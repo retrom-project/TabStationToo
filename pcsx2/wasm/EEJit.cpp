@@ -1411,6 +1411,7 @@ namespace
 			, m_checked(checked)
 			, m_fn(0)
 			, m_regs(m_fn, ValType::I64, kNumRegs, &RegAddr)
+			, m_fpu(m_fn, ValType::I32, kNumFpuRegs, &FpuAddr)
 		{
 			m_a = m_fn.local(ValType::I32);
 			m_j = m_fn.local(ValType::I32);
@@ -1605,15 +1606,36 @@ namespace
 		// ---- guest registers in locals (RegCache.h) -------------------------------------------------------
 		// The low doublewords (UD[0]) of the GPRs, HI and LO live in i64 locals while the block runs. The upper
 		// doublewords stay in cpuRegs: instructions using all 128 bits go through it (Writeback() before a read,
-		// Invalidate() after a write).
+		// Invalidate() after a write). FPU FPR[0..31], ACC and FCR31 live in i32 locals in m_fpu; m_fpu_clean
+		// tracks which FPR/ACC slots are guaranteed fpuDouble()-clean so redundant clamping is skipped.
 		static constexpr u32 kHI = 32, kLO = 33, kNumRegs = 34;
-		using RegState = WasmJit::RegCache::State;
+		static constexpr u32 kFpuAcc = 32, kFpuFcr31 = 33, kNumFpuRegs = 34;
+		struct RegState
+		{
+			WasmJit::RegCache::State gpr;
+			WasmJit::RegCache::State fpu;
+			u64 fpu_clean = 0;
+			bool operator==(const RegState& o) const
+			{
+				return gpr == o.gpr && fpu == o.fpu && fpu_clean == o.fpu_clean;
+			}
+		};
 
 		static u32 RegAddr(u32 r)
 		{
 			return r < 32 ? GPR(r) : r == kHI ? Addr(&cpuRegs.HI.UD[0]) : Addr(&cpuRegs.LO.UD[0]);
 		}
-		RegState& Regs() { return m_regs.state(); }
+		static u32 FpuAddr(u32 r)
+		{
+			return r < 32 ? Addr(&fpuRegs.fpr[r].UL) : r == kFpuAcc ? Addr(&fpuRegs.ACC.UL) : Addr(&fpuRegs.fprc[31]);
+		}
+		RegState SaveRegs() { return {m_regs.state(), m_fpu.state(), m_fpu_clean}; }
+		void RestoreRegs(const RegState& s)
+		{
+			m_regs.state() = s.gpr;
+			m_fpu.state() = s.fpu;
+			m_fpu_clean = s.fpu_clean;
+		}
 		void Get64(u32 r) { m_regs.Get(r); }
 		void Get32(u32 r)
 		{
@@ -1623,10 +1645,35 @@ namespace
 		void Ensure(u32 r) { m_regs.Ensure(r); }
 		void Set64(u32 r) { m_regs.Set(r); }
 		void Writeback(u32 r) { m_regs.Writeback(r); }
-		void WritebackAll() { m_regs.WritebackAll(); }
+		void WritebackAll()
+		{
+			m_regs.WritebackAll();
+			m_fpu.WritebackAll();
+		}
 		void Invalidate(u32 r) { m_regs.Invalidate(1ull << r); }
-		void InvalidateAll() { m_regs.Invalidate(~0ull); }
-		void Reconcile(const RegState& target) { m_regs.Reconcile(target); }
+		void InvalidateAll()
+		{
+			m_regs.Invalidate(~0ull);
+			m_fpu.Invalidate(~0ull);
+			m_fpu_clean = 0;
+		}
+		void Reconcile(const RegState& target)
+		{
+			m_regs.Reconcile(target.gpr);
+			m_fpu.Reconcile(target.fpu);
+			m_fpu_clean = target.fpu_clean;
+		}
+		void FpuSet(u32 r, bool clean)
+		{
+			m_fpu.Set(r);
+			if (r <= kFpuAcc)
+			{
+				if (clean)
+					m_fpu_clean |= (1ull << r);
+				else
+					m_fpu_clean &= ~(1ull << r);
+			}
+		}
 
 		// ---- helpers ------------------------------------------------------------------------------------------
 		void StorePcCode(u32 pc, u32 code)
@@ -1650,7 +1697,7 @@ namespace
 		void CheckPc(u32 expected)
 		{
 			Function& f = m_fn;
-			EEJIT_CHECK(Regs().dirty == 0);
+			EEJIT_CHECK(m_regs.state().dirty == 0 && m_fpu.state().dirty == 0);
 			f.i32_const(0);
 			f.i32_load(Addr(&cpuRegs.pc));
 			f.i32_const(static_cast<s32>(expected));
@@ -1814,6 +1861,8 @@ namespace
 			CallVoid(FnIndex(d.op->interpret));
 			const u64 writes = FallbackWrites(code);
 			m_regs.Invalidate(writes); // not dirty: written back before the call
+			m_fpu.Invalidate(~0ull);
+			m_fpu_clean = 0;
 			if ((code >> 26) == 0x10) // COP0: MTC0 may change Config
 				RefreshFactor();
 			if (!in_delay_slot)
@@ -2500,8 +2549,8 @@ namespace
 		// `writes`: the cached registers the function may write.
 		void EmitSlowPath(u32 pc, u32 code, const Decoded& d, bool in_delay_slot, const RegState& pre, u64 writes)
 		{
-			const RegState fast = Regs();
-			Regs() = pre;
+			const RegState fast = SaveRegs();
+			RestoreRegs(pre);
 			StorePcCode(pc, code);
 			FlushCyclesSlowPath();
 			WritebackAll();
@@ -2520,7 +2569,7 @@ namespace
 			m_pending += d.op->cycles;
 			s_native_instrs++;
 			Ensure(rs);
-			const RegState pre = Regs();
+			const RegState pre = SaveRegs();
 			f.block(); // done
 			f.block(); // slow
 			LoadGPR32(rs);
@@ -2532,7 +2581,7 @@ namespace
 			f.i64_extend32_s();
 			f.i64_ne();
 			f.br_if(0);
-			EEJIT_CHECK(Regs() == pre);
+			EEJIT_CHECK(SaveRegs() == pre);
 			if (rt != 0)
 			{
 				f.local_get(m_v);
@@ -2558,7 +2607,7 @@ namespace
 				return;
 			Writeback(rs);
 			Writeback(rt);
-			const RegState pre = Regs();
+			const RegState pre = SaveRegs();
 			const u32 idx = VLocal(0);
 			f.block(); // done
 			f.block(); // slow
@@ -2636,19 +2685,19 @@ namespace
 			f.select();
 			f.f32_reinterpret_i32();
 		}
-		void FpuDoubleReg(u32 addr)
+		void FpuDoubleReg(u32 r)
 		{
-			m_fn.i32_const(0);
-			m_fn.i32_load(addr);
-			FpuDouble();
+			m_fpu.Get(r);
+			if (m_fpu_clean & (1ull << r))
+				m_fn.f32_reinterpret_i32();
+			else
+				FpuDouble();
 		}
 		// FCR31 = (FCR31 & and_mask) | or_value
 		void Fcr31AndOr(u32 and_mask, u32 or_value)
 		{
 			Function& f = m_fn;
-			f.i32_const(0);
-			f.i32_const(0);
-			f.i32_load(FCR31());
+			m_fpu.Get(kFpuFcr31);
 			if (and_mask != 0xffffffffu)
 			{
 				f.i32_const(static_cast<s32>(and_mask));
@@ -2659,86 +2708,94 @@ namespace
 				f.i32_const(static_cast<s32>(or_value));
 				f.i32_or();
 			}
-			f.i32_store(FCR31());
+			m_fpu.Set(kFpuFcr31);
 		}
 		// The f32 result on the stack goes to dst through checkOverflow(O | SO) and checkUnderflow(U | SU).
-		void FpuStoreChecked(u32 dst)
+		void FpuStoreChecked(u32 dst, bool mark_clean)
 		{
 			Function& f = m_fn;
-			const u32 r = ILocal(2);
+			const u32 r = ILocal(2), a = ILocal(0);
+			m_fpu.Ensure(kFpuFcr31);
 			f.i32_reinterpret_f32();
 			f.local_tee(r);
 			f.i32_const(0x7fffffff);
 			f.i32_and();
-			f.i32_const(0x7f800000);
-			f.i32_eq();
-			f.if_();
+			f.local_tee(a);
+			f.i32_const(0x00800000);
+			f.i32_sub();
+			f.i32_const(0x7f000000);
+			f.i32_ge_u();
+			f.local_get(a);
+			f.i32_const(0);
+			f.i32_ne();
+			f.i32_and();
+			f.if_unlikely();
 			{
-				f.local_get(r);
-				f.i32_const(static_cast<s32>(0x80000000u));
-				f.i32_and();
-				f.i32_const(0x7f7fffff);
-				f.i32_or();
-				f.local_set(r);
-				Fcr31AndOr(0xffffffffu, 0x00008000 | 0x00000010);
-			}
-			f.else_();
-			{
-				// clear O, then underflow: exponent 0 and a mantissa
-				f.local_get(r);
+				f.local_get(a);
 				f.i32_const(0x7f800000);
-				f.i32_and();
-				f.i32_eqz();
-				f.local_get(r);
-				f.i32_const(0x007fffff);
-				f.i32_and();
-				f.i32_const(0);
-				f.i32_ne();
-				f.i32_and();
+				f.i32_eq();
 				f.if_();
 				{
 					f.local_get(r);
 					f.i32_const(static_cast<s32>(0x80000000u));
 					f.i32_and();
+					f.i32_const(0x7f7fffff);
+					f.i32_or();
 					f.local_set(r);
-					Fcr31AndOr(~0x00008000u, 0x00004000 | 0x00000008);
+					Fcr31AndOr(0xffffffffu, 0x00008000 | 0x00000010);
 				}
 				f.else_();
-				Fcr31AndOr(~(0x00008000u | 0x00004000u), 0);
+				{
+					f.local_get(a);
+					f.i32_const(0x00800000);
+					f.i32_lt_u();
+					f.if_();
+					{
+						f.local_get(r);
+						f.i32_const(static_cast<s32>(0x80000000u));
+						f.i32_and();
+						f.local_set(r);
+						Fcr31AndOr(~0x00008000u, 0x00004000 | 0x00000008);
+					}
+					f.else_();
+					Fcr31AndOr(~(0x00008000u | 0x00004000u), 0);
+					f.end();
+				}
 				f.end();
 			}
+			f.else_();
+			{
+				Fcr31AndOr(~(0x00008000u | 0x00004000u), 0);
+			}
 			f.end();
-			f.i32_const(0);
 			f.local_get(r);
-			f.i32_store(dst);
+			FpuSet(dst, mark_clean);
 		}
 
 		void EmitFpu(u32 code, Kind k)
 		{
 			Function& f = m_fn;
 			const u32 rt = Rt(code), ft = Rt(code), fs = Rd(code), fd = Sa(code);
-			const u32 acc = Addr(&fpuRegs.ACC.UL);
 			switch (k)
 			{
 				case Kind::MFC1:
 					if (rt == 0)
 						return;
-					f.i32_const(0);
-					f.i64_load32_s(FPR(fs));
+					m_fpu.Get(fs);
+					f.i64_extend_i32_s();
 					Set64(rt);
 					return;
 				case Kind::MTC1:
-					f.i32_const(0);
 					LoadGPR32(rt);
-					f.i32_store(FPR(fs));
+					FpuSet(fs, /*clean=*/false);
 					return;
 				case Kind::CFC1:
 					if (rt == 0)
 						return;
 					if (fs == 31)
 					{
-						f.i32_const(0);
-						f.i64_load32_s(FCR31());
+						m_fpu.Get(kFpuFcr31);
+						f.i64_extend_i32_s();
 					}
 					else
 						f.i64_const(fs == 0 ? 0x2E00 : 0);
@@ -2747,20 +2804,19 @@ namespace
 				case Kind::CTC1:
 					if (fs != 31)
 						return;
-					f.i32_const(0);
 					LoadGPR32(rt);
-					f.i32_store(FCR31());
+					m_fpu.Set(kFpuFcr31);
 					return;
 				case Kind::ADD_S: case Kind::SUB_S: case Kind::MUL_S:
 				case Kind::ADDA_S: case Kind::SUBA_S: case Kind::MULA_S:
 				{
 					const bool a = k == Kind::ADDA_S || k == Kind::SUBA_S || k == Kind::MULA_S;
-					FpuDoubleReg(FPR(fs));
-					FpuDoubleReg(FPR(ft));
+					FpuDoubleReg(fs);
+					FpuDoubleReg(ft);
 					if (k == Kind::ADD_S || k == Kind::ADDA_S) f.f32_add();
 					else if (k == Kind::SUB_S || k == Kind::SUBA_S) f.f32_sub();
 					else f.f32_mul();
-					FpuStoreChecked(a ? acc : FPR(fd));
+					FpuStoreChecked(a ? kFpuAcc : fd, /*mark_clean=*/true);
 					return;
 				}
 				case Kind::DIV_S:
@@ -2769,11 +2825,12 @@ namespace
 					// for a dividend with exponent 0 too); else fpuDouble(fs) / fpuDouble(ft) through checkOverflow()
 					// and checkUnderflow() without flags. The divide-by-zero path needs proper testing (GTA hashes only).
 					const u32 sv = ILocal(2), tv = ILocal(3);
-					f.i32_const(0);
-					f.i32_load(FPR(fs));
+					const bool fs_clean = (m_fpu_clean & (1ull << fs)) != 0;
+					const bool ft_clean = (m_fpu_clean & (1ull << ft)) != 0;
+					m_fpu.Ensure(kFpuFcr31);
+					m_fpu.Get(fs);
 					f.local_set(sv);
-					f.i32_const(0);
-					f.i32_load(FPR(ft));
+					m_fpu.Get(ft);
 					f.local_set(tv);
 					f.local_get(tv);
 					f.i32_const(0x7f800000);
@@ -2781,9 +2838,7 @@ namespace
 					f.i32_eqz();
 					f.if_();
 					{
-						f.i32_const(0);
-						f.i32_const(0);
-						f.i32_load(FCR31());
+						m_fpu.Get(kFpuFcr31);
 						f.i32_const(0x00020000 | 0x00000040); // I | SI
 						f.i32_const(0x00010000 | 0x00000020); // D | SD
 						f.local_get(sv);
@@ -2792,8 +2847,7 @@ namespace
 						f.i32_eqz();
 						f.select();
 						f.i32_or();
-						f.i32_store(FCR31());
-						f.i32_const(0);
+						m_fpu.Set(kFpuFcr31);
 						f.local_get(tv);
 						f.local_get(sv);
 						f.i32_xor();
@@ -2801,18 +2855,17 @@ namespace
 						f.i32_and();
 						f.i32_const(0x7f7fffff);
 						f.i32_or();
-						f.i32_store(FPR(fd));
+						FpuSet(fd, /*clean=*/true);
 					}
 					f.else_();
 					{
 						f.local_get(sv);
-						FpuDouble();
+						if (fs_clean) f.f32_reinterpret_i32(); else FpuDouble();
 						f.local_get(tv);
-						FpuDouble();
+						if (ft_clean) f.f32_reinterpret_i32(); else FpuDouble();
 						f.f32_div();
 						f.i32_reinterpret_f32();
 						f.local_set(sv);
-						f.i32_const(0);
 						// infinity: sign | max; exponent 0 with a mantissa: the signed zero; else as is
 						f.local_get(sv);
 						f.i32_const(static_cast<s32>(0x80000000u));
@@ -2839,29 +2892,29 @@ namespace
 						f.i32_const(0x7f800000);
 						f.i32_eq();
 						f.select();
-						f.i32_store(FPR(fd));
+						FpuSet(fd, /*clean=*/true);
 					}
 					f.end();
+					m_fpu.state().dirty |= (1ull << kFpuFcr31);
 					return;
 				}
 				case Kind::SQRT_S:
 				{
 					// COP1::SQRT_S (FPU.cpp:359-369)
 					const u32 tv = ILocal(2);
+					const bool ft_clean = (m_fpu_clean & (1ull << ft)) != 0;
 					Fcr31AndOr(~(0x00020000u | 0x00010000u), 0); // clear I | D
-					f.i32_const(0);
-					f.i32_load(FPR(ft));
+					m_fpu.Get(ft);
 					f.local_tee(tv);
 					f.i32_const(0x7f800000);
 					f.i32_and();
 					f.i32_eqz();
 					f.if_();
 					{
-						f.i32_const(0);
 						f.local_get(tv);
 						f.i32_const(static_cast<s32>(0x80000000u));
 						f.i32_and();
-						f.i32_store(FPR(fd));
+						FpuSet(fd, /*clean=*/true);
 					}
 					f.else_();
 					{
@@ -2871,12 +2924,12 @@ namespace
 						f.if_();
 						Fcr31AndOr(0xffffffffu, 0x00020000 | 0x00000040); // I | SI
 						f.end();
-						f.i32_const(0);
 						f.local_get(tv);
-						FpuDouble();
+						if (ft_clean) f.f32_reinterpret_i32(); else FpuDouble();
 						f.f32_abs();
 						f.f32_sqrt();
-						f.f32_store(FPR(fd));
+						f.i32_reinterpret_f32();
+						FpuSet(fd, /*clean=*/true);
 					}
 					f.end();
 					return;
@@ -2885,12 +2938,12 @@ namespace
 				{
 					// COP1::RSQRT_S (FPU.cpp:339-357)
 					const u32 sv = ILocal(2), tv = ILocal(3);
+					const bool fs_clean = (m_fpu_clean & (1ull << fs)) != 0;
+					const bool ft_clean = (m_fpu_clean & (1ull << ft)) != 0;
 					Fcr31AndOr(~(0x00020000u | 0x00010000u), 0); // clear D | I
-					f.i32_const(0);
-					f.i32_load(FPR(fs));
+					m_fpu.Get(fs);
 					f.local_set(sv);
-					f.i32_const(0);
-					f.i32_load(FPR(ft));
+					m_fpu.Get(ft);
 					f.local_tee(tv);
 					f.i32_const(0x7f800000);
 					f.i32_and();
@@ -2898,13 +2951,12 @@ namespace
 					f.if_();
 					{
 						Fcr31AndOr(0xffffffffu, 0x00010000 | 0x00000020); // D | SD
-						f.i32_const(0);
 						f.local_get(tv);
 						f.i32_const(static_cast<s32>(0x80000000u));
 						f.i32_and();
 						f.i32_const(0x7f7fffff);
 						f.i32_or();
-						f.i32_store(FPR(fd));
+						FpuSet(fd, /*clean=*/true);
 					}
 					f.else_();
 					{
@@ -2915,16 +2967,15 @@ namespace
 						Fcr31AndOr(0xffffffffu, 0x00020000 | 0x00000040); // I | SI
 						f.end();
 						f.local_get(sv);
-						FpuDouble();
+						if (fs_clean) f.f32_reinterpret_i32(); else FpuDouble();
 						f.local_get(tv);
-						FpuDouble();
+						if (ft_clean) f.f32_reinterpret_i32(); else FpuDouble();
 						f.f32_abs();
 						f.f32_sqrt();
 						f.f32_div();
 						f.i32_reinterpret_f32();
 						f.local_set(sv);
 						// checkOverflow(0) / checkUnderflow(0)
-						f.i32_const(0);
 						f.local_get(sv);
 						f.i32_const(static_cast<s32>(0x80000000u));
 						f.i32_and();
@@ -2950,7 +3001,7 @@ namespace
 						f.i32_const(0x7f800000);
 						f.i32_eq();
 						f.select();
-						f.i32_store(FPR(fd));
+						FpuSet(fd, /*clean=*/true);
 					}
 					f.end();
 					return;
@@ -2958,32 +3009,30 @@ namespace
 				case Kind::MADD_S: case Kind::MSUB_S:
 				{
 					// temp = fpuDouble(fs) * fpuDouble(ft); fd = fpuDouble(ACC) +- fpuDouble(temp)
-					FpuDoubleReg(acc);
-					FpuDoubleReg(FPR(fs));
-					FpuDoubleReg(FPR(ft));
+					FpuDoubleReg(kFpuAcc);
+					FpuDoubleReg(fs);
+					FpuDoubleReg(ft);
 					f.f32_mul();
 					f.i32_reinterpret_f32();
 					FpuDouble();
 					if (k == Kind::MADD_S) f.f32_add(); else f.f32_sub();
-					FpuStoreChecked(FPR(fd));
+					FpuStoreChecked(fd, /*mark_clean=*/true);
 					return;
 				}
 				case Kind::MADDA_S: case Kind::MSUBA_S:
 				{
 					// ACC +-= fpuDouble(fs) * fpuDouble(ft), on the raw ACC and product
-					f.i32_const(0);
-					f.f32_load(acc);
-					FpuDoubleReg(FPR(fs));
-					FpuDoubleReg(FPR(ft));
+					m_fpu.Get(kFpuAcc);
+					f.f32_reinterpret_i32();
+					FpuDoubleReg(fs);
+					FpuDoubleReg(ft);
 					f.f32_mul();
 					if (k == Kind::MADDA_S) f.f32_add(); else f.f32_sub();
-					FpuStoreChecked(acc);
+					FpuStoreChecked(kFpuAcc, /*mark_clean=*/false);
 					return;
 				}
 				case Kind::ABS_S: case Kind::NEG_S:
-					f.i32_const(0);
-					f.i32_const(0);
-					f.i32_load(FPR(fs));
+					m_fpu.Get(fs);
 					if (k == Kind::ABS_S)
 					{
 						f.i32_const(0x7fffffff);
@@ -2994,27 +3043,22 @@ namespace
 						f.i32_const(static_cast<s32>(0x80000000u));
 						f.i32_xor();
 					}
-					f.i32_store(FPR(fd));
+					FpuSet(fd, (m_fpu_clean & (1ull << fs)) != 0);
 					Fcr31AndOr(~(0x00008000u | 0x00004000u), 0);
 					return;
 				case Kind::MOV_S:
-					f.i32_const(0);
-					f.i32_const(0);
-					f.i32_load(FPR(fs));
-					f.i32_store(FPR(fd));
+					m_fpu.Get(fs);
+					FpuSet(fd, (m_fpu_clean & (1ull << fs)) != 0);
 					return;
 				case Kind::MAX_S: case Kind::MIN_S:
 				{
 					// fp_max/fp_min: both negative ? min/max : max/min, as s32
 					const u32 a = ILocal(0), b = ILocal(1);
 					const bool mx = k == Kind::MAX_S;
-					f.i32_const(0);
-					f.i32_load(FPR(fs));
+					m_fpu.Get(fs);
 					f.local_set(a);
-					f.i32_const(0);
-					f.i32_load(FPR(ft));
+					m_fpu.Get(ft);
 					f.local_set(b);
-					f.i32_const(0);
 					// smaller (signed) and larger
 					auto smaller = [&] { f.local_get(a); f.local_get(b); f.local_get(a); f.local_get(b); f.i32_lt_s(); f.select(); };
 					auto larger = [&] { f.local_get(a); f.local_get(b); f.local_get(a); f.local_get(b); f.i32_gt_s(); f.select(); };
@@ -3026,7 +3070,7 @@ namespace
 					f.i32_const(0);
 					f.i32_lt_s(); // both negative
 					f.select();
-					f.i32_store(FPR(fd));
+					FpuSet(fd, ((m_fpu_clean & (1ull << fs)) != 0) && ((m_fpu_clean & (1ull << ft)) != 0));
 					Fcr31AndOr(~(0x00008000u | 0x00004000u), 0);
 					return;
 				}
@@ -3036,36 +3080,31 @@ namespace
 				case Kind::C_EQ: case Kind::C_LT: case Kind::C_LE:
 				{
 					const u32 c = ILocal(2);
-					FpuDoubleReg(FPR(fs));
-					FpuDoubleReg(FPR(ft));
+					FpuDoubleReg(fs);
+					FpuDoubleReg(ft);
 					if (k == Kind::C_EQ) f.f32_eq(); else if (k == Kind::C_LT) f.f32_lt(); else f.f32_le();
 					f.local_set(c);
-					f.i32_const(0);
-					f.i32_const(0);
-					f.i32_load(FCR31());
+					m_fpu.Get(kFpuFcr31);
 					f.i32_const(static_cast<s32>(~0x00800000u));
 					f.i32_and();
 					f.local_get(c);
 					f.i32_const(23);
 					f.i32_shl();
 					f.i32_or();
-					f.i32_store(FCR31());
+					m_fpu.Set(kFpuFcr31);
 					return;
 				}
 				case Kind::CVT_S:
-					f.i32_const(0);
-					f.i32_const(0);
-					f.i32_load(FPR(fs));
+					m_fpu.Get(fs);
 					f.f32_convert_i32_s();
-					f.f32_store(FPR(fd));
+					f.i32_reinterpret_f32();
+					FpuSet(fd, /*clean=*/true);
 					return;
 				case Kind::CVT_W:
 				{
 					// exponent <= 0x4e8: (s32)f; else 0x7fffffff or 0x80000000 by sign
 					const u32 x = ILocal(0);
-					f.i32_const(0);
-					f.i32_const(0);
-					f.i32_load(FPR(fs));
+					m_fpu.Get(fs);
 					f.local_tee(x);
 					f.i32_const(0x7f800000);
 					f.i32_and();
@@ -3082,7 +3121,7 @@ namespace
 					f.i32_shr_u();
 					f.i32_add(); // 0x7fffffff + 1 = 0x80000000 when negative
 					f.end();
-					f.i32_store(FPR(fd));
+					FpuSet(fd, /*clean=*/false);
 					return;
 				}
 				default:
@@ -4539,7 +4578,7 @@ namespace
 				Writeback(rt);
 			else if (o.type == C2::CTC2 || (o.type == C2::CFC2 && rt != 0))
 				Ensure(rt);
-			const RegState pre = Regs();
+			const RegState pre = SaveRegs();
 			f.block(); // done
 			f.block(); // slow
 			Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
@@ -4565,7 +4604,7 @@ namespace
 				f.i64_const(0);
 				f.i64_lt_s();
 				f.br_if(0);
-				EEJIT_CHECK(Regs() == pre);
+				EEJIT_CHECK(SaveRegs() == pre);
 				if (lq)
 				{
 					if (rt != 0)
@@ -4590,8 +4629,8 @@ namespace
 				EmitCop2Body(code, o);
 			f.br(1);
 			f.end(); // slow
-			const RegState fast = Regs();
-			Regs() = pre;
+			const RegState fast = SaveRegs();
+			RestoreRegs(pre);
 			StorePcCode(pc, code);
 			FlushCyclesSlowPath();
 			WritebackAll();
@@ -4707,7 +4746,7 @@ namespace
 			f.i32_and();
 			f.if_unlikely();
 			{
-				const RegState saved = Regs();
+				const RegState saved = SaveRegs();
 				const u32 saved_pending = m_pending;
 				const bool saved_dirty = m_cyc_dirty;
 				m_pending += run[0].d.op->cycles;
@@ -4718,7 +4757,7 @@ namespace
 				Leave(kAnyPc, false);
 				m_pending = saved_pending;
 				m_cyc_dirty = saved_dirty;
-				Regs() = saved;
+				RestoreRegs(saved);
 			}
 			f.end();
 
@@ -4758,7 +4797,7 @@ namespace
 						m_hb_ok = true;
 					}
 					Ensure(rs);
-					const RegState pre_mem = Regs();
+					const RegState pre_mem = SaveRegs();
 					const u32 pending_before = m_pending;
 					const bool cyc_dirty_before = m_cyc_dirty;
 					const Cop2Cache c2_before = c2;
@@ -4791,7 +4830,7 @@ namespace
 					f.i64_const(0);
 					f.i64_lt_s();
 					f.br_if(0);
-					EEJIT_CHECK(Regs() == pre_mem);
+					EEJIT_CHECK(SaveRegs() == pre_mem);
 					f.local_get(m_v);
 					f.i32_wrap_i64();
 					f.local_set(m_hb);
@@ -4836,7 +4875,7 @@ namespace
 					f.br(1);
 					f.end(); // mem_slow
 					const u32 pending_after = m_pending;
-					Regs() = pre_mem;
+					RestoreRegs(pre_mem);
 					m_pending = pending_before;
 					m_cyc_dirty = cyc_dirty_before;
 					if (is_load)
@@ -5077,7 +5116,7 @@ namespace
 				m_hb_ok = true;
 			}
 			Ensure(rs);
-			const RegState pre = Regs();
+			const RegState pre = SaveRegs();
 			const u32 pending0 = m_pending;
 			const bool cyc_dirty0 = m_cyc_dirty;
 			f.block(); // done
@@ -5122,7 +5161,7 @@ namespace
 			f.i64_const(0);
 			f.i64_lt_s();
 			f.br_if(0);
-			EEJIT_CHECK(Regs() == pre);
+			EEJIT_CHECK(SaveRegs() == pre);
 			f.local_get(m_v);
 			f.i32_wrap_i64();
 			f.local_set(m_hb); // the host address of a + lo
@@ -5148,7 +5187,7 @@ namespace
 					case Kind::LWU: host(); f.i64_load32_u(off); Set64(rt); break;
 					case Kind::LD: host(); f.i64_load(off); Set64(rt); break;
 					case Kind::LQ: f.i32_const(0); host(); f.v128_load(off); f.v128_store(GPR(rt)); Invalidate(rt); break;
-					case Kind::LWC1: f.i32_const(0); host(); f.i32_load(off); f.i32_store(Addr(&fpuRegs.fpr[rt].UL)); break;
+					case Kind::LWC1: host(); f.i32_load(off); FpuSet(rt, /*clean=*/false); break;
 					case Kind::SB: host(); LoadGPR32(rt); f.i32_store8(off); break;
 					case Kind::SH: host(); LoadGPR32(rt); f.i32_store16(off); break;
 					case Kind::SW: host(); LoadGPR32(rt); f.i32_store(off); break;
@@ -5157,7 +5196,7 @@ namespace
 						Writeback(rt); // stored from cpuRegs, all 128 bits
 						host(); f.i32_const(0); f.v128_load(GPR(rt)); f.v128_store(off);
 						break;
-					case Kind::SWC1: host(); f.i32_const(0); f.i32_load(Addr(&fpuRegs.fpr[rt].UL)); f.i32_store(off); break;
+					case Kind::SWC1: host(); m_fpu.Get(rt); f.i32_store(off); break;
 					default: EEJIT_CHECK(false); break;
 				}
 			}
@@ -5168,9 +5207,9 @@ namespace
 			}
 			f.br(1);
 			f.end(); // access by access
-			const RegState fast = Regs();
+			const RegState fast = SaveRegs();
 			const u32 pending = m_pending;
-			Regs() = pre;
+			RestoreRegs(pre);
 			m_pending = pending0;
 			m_cyc_dirty = cyc_dirty0;
 			for (u32 i = 0; i < run.size(); i++)
@@ -5214,12 +5253,14 @@ namespace
 			Ensure(rs);
 			if (d.kind == Kind::SQ)
 				Writeback(rt); // stored from cpuRegs, all 128 bits
+			else if (d.kind == Kind::SWC1)
+				m_fpu.Ensure(rt);
 			else if (!is_load || d.kind == Kind::LDL || d.kind == Kind::LDR)
 			{
-				if (d.kind != Kind::LWC1 && d.kind != Kind::SWC1)
+				if (d.kind != Kind::LWC1)
 					Ensure(rt);
 			}
-			const RegState pre = Regs();
+			const RegState pre = SaveRegs();
 			f.block(); // done
 			f.block(); // slow
 			LoadGPR32(rs);
@@ -5255,7 +5296,7 @@ namespace
 			f.i64_const(0);
 			f.i64_lt_s();
 			f.br_if(0);
-			EEJIT_CHECK(Regs() == pre);
+			EEJIT_CHECK(SaveRegs() == pre);
 
 			auto host = [&] { f.local_get(m_v); f.i32_wrap_i64(); };
 			switch (d.kind)
@@ -5268,7 +5309,7 @@ namespace
 				case Kind::LWU: host(); f.i64_load32_u(0); Set64(rt); break;
 				case Kind::LD: host(); f.i64_load(0); Set64(rt); break;
 				case Kind::LQ: f.i32_const(0); host(); f.v128_load(0); f.v128_store(GPR(rt)); Invalidate(rt); break;
-				case Kind::LWC1: f.i32_const(0); host(); f.i32_load(0); f.i32_store(Addr(&fpuRegs.fpr[rt].UL)); break;
+				case Kind::LWC1: host(); f.i32_load(0); FpuSet(rt, /*clean=*/false); break;
 				case Kind::SB: host(); LoadGPR32(rt); f.i32_store8(0); break;
 				case Kind::SH: host(); LoadGPR32(rt); f.i32_store16(0); break;
 				case Kind::SW: host(); LoadGPR32(rt); f.i32_store(0); break;
@@ -5277,7 +5318,7 @@ namespace
 					EEJIT_CHECK(!m_regs.IsDirty(rt));
 					host(); f.i32_const(0); f.v128_load(GPR(rt)); f.v128_store(0);
 					break;
-				case Kind::SWC1: host(); f.i32_const(0); f.i32_load(Addr(&fpuRegs.fpr[rt].UL)); f.i32_store(0); break;
+				case Kind::SWC1: host(); m_fpu.Get(rt); f.i32_store(0); break;
 				case Kind::LDL: case Kind::LDR: case Kind::SDL: case Kind::SDR: EmitUnaligned64(d.kind, rt); break;
 				default: break;
 			}
@@ -5286,8 +5327,8 @@ namespace
 				EmitNoteWrite();
 			f.br(1);
 			f.end(); // slow
-			const RegState fast = Regs();
-			Regs() = pre;
+			const RegState fast = SaveRegs();
+			RestoreRegs(pre);
 			StorePcCode(pc, code);
 			FlushCyclesSlowPath();
 			WritebackAll();
@@ -5296,6 +5337,11 @@ namespace
 				CheckPc(pc + 4);
 			if (is_load) // the interpreter's function wrote rt
 				Invalidate(rt);
+			if (d.kind == Kind::LWC1)
+			{
+				m_fpu.Invalidate(1ull << rt);
+				m_fpu_clean &= ~(1ull << rt);
+			}
 			Reconcile(fast);
 			f.end(); // done
 			if (m_pending || m_cyc_dirty)
@@ -5393,7 +5439,7 @@ namespace
 			auto taken = [&](u32 target) {
 				const u32 saved_pending = m_pending;
 				const bool saved_dirty = m_cyc_dirty;
-				const RegState saved_regs = Regs();
+				const RegState saved_regs = SaveRegs();
 				EmitDelaySlot(pc + 4);
 				FlushCycles();
 				WritebackAll();
@@ -5468,7 +5514,7 @@ namespace
 				}
 				m_pending = saved_pending;
 				m_cyc_dirty = saved_dirty;
-				Regs() = saved_regs;
+				RestoreRegs(saved_regs);
 			};
 
 			switch (d.kind)
@@ -5512,8 +5558,7 @@ namespace
 			// Condition (64-bit signed compares, as the interpreter does; BC1x: FCR31's C bit).
 			if (fpu)
 			{
-				f.i32_const(0);
-				f.i32_load(Addr(&fpuRegs.fprc[31]));
+				m_fpu.Get(kFpuFcr31);
 				f.i32_const(0x00800000);
 				f.i32_and();
 				if (d.kind == Kind::BC1F || d.kind == Kind::BC1FL)
@@ -5555,13 +5600,14 @@ namespace
 				// written back before and read again after (BIOS hooks, savestates).
 				f.call(kFnBranchDue);
 				f.if_unlikely();
-				const RegState saved_regs = Regs();
+				const RegState saved_regs = SaveRegs();
 				WritebackAll();
 				CallVoid(FnIndex(&intJitBranchTest));
 				CheckPc(resume);
 				InvalidateAll();
 				Reconcile(saved_regs);
 				f.end();
+				m_fpu_clean = 0; // BIOS hooks or savestate load inside intJitBranchTest may have modified FPRs
 			}
 			m_next_pc = resume;
 			return true;
@@ -5677,6 +5723,8 @@ namespace
 	private:
 		Function m_fn;
 		WasmJit::RegCache m_regs;
+		WasmJit::RegCache m_fpu;
+		u64 m_fpu_clean = 0;
 		u32 m_a, m_j, m_cyc, m_f;
 		u32 m_vloc[8] = {};
 		u32 m_vf_loc[33] = {};
