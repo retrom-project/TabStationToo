@@ -15,6 +15,9 @@
 #include "VMManager.h"
 
 #include "fmt/format.h"
+#ifdef ARCH_WASM
+#include "wasm/CodeWrites.h"
+#endif
 
 GS_VideoMode gsVideoMode = GS_VideoMode::Uninitialized;
 bool gsIsInterlaced = false;
@@ -219,7 +222,11 @@ static int __Deci2Call(int call, u32 *addr)
 
 				eeConLog( ShiftJIS_ConvertString(deci2buffer) );
 			}
-			((u32*)PSM(deci2addr))[3] = 0;
+			u32* d2 = (u32*)PSM(deci2addr);
+			d2[3] = 0;
+#ifdef ARCH_WASM
+			CodeWrites::NoteSmall(&d2[3], sizeof(u32));
+#endif
 			return 1;
 		}
 

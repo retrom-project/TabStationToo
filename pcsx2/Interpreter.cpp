@@ -12,6 +12,7 @@
 #include "common/FastJmp.h"
 
 #ifdef ARCH_WASM
+#include "wasm/CodeWrites.h"
 #include "wasm/EEJit.h"
 #endif
 
@@ -856,6 +857,21 @@ static void intStep()
 
 static void intClear(u32 Addr, u32 Size)
 {
+#ifdef ARCH_WASM
+	if (!Size)
+		return;
+	using namespace vtlb_private;
+	const u64 end_addr = static_cast<u64>(Addr) + static_cast<u64>(Size) * 4 - 1;
+	const u32 end_page = static_cast<u32>(std::min<u64>(end_addr >> VTLB_PAGE_BITS, (1u << (32 - VTLB_PAGE_BITS)) - 1));
+	for (u32 page = Addr >> VTLB_PAGE_BITS;; page++)
+	{
+		const VTLBVirtual vmv = vtlbdata.vmap[page];
+		if (!vmv.isHandler(page << VTLB_PAGE_BITS))
+			CodeWrites::Note(reinterpret_cast<const void*>(vmv.assumePtr(page << VTLB_PAGE_BITS)), VTLB_PAGE_SIZE);
+		if (page == end_page)
+			break;
+	}
+#endif
 }
 
 static void intShutdown() {

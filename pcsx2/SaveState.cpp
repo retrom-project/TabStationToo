@@ -43,6 +43,9 @@
 
 #include <csetjmp>
 #include <png.h>
+#ifdef ARCH_WASM
+#include "wasm/CodeWrites.h"
+#endif
 
 using namespace R5900;
 
@@ -66,6 +69,9 @@ static void PreLoadPrep()
 
 static void PostLoadPrep()
 {
+#ifdef ARCH_WASM
+	CodeWrites::NoteAll();
+#endif
 	resetCache();
 //	WriteCP0Status(cpuRegs.CP0.n.Status.val);
 	for (int i = 0; i < 48; i++)
