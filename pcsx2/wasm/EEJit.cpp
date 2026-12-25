@@ -1394,16 +1394,18 @@ namespace
 	const u32* SnapWord(const CodeSnapshot* snap, u32 pc);
 
 	u32 WaitLoopBit();
+	void EmitBranchDue(Function& f);
 
 	class BlockCompiler
 	{
 	public:
 		// host_page: the page's words to compile; host_addr: where the page is in memory (the same unless the words are
 		// a copy, taken for code generated on another thread: `deferred`, see CompileJob).
-		BlockCompiler(u32 type_v_v, u32 type_i_v, u32 page_vaddr, const u32* host_page, const u32* host_addr,
+		BlockCompiler(u32 type_v_v, u32 type_i_v, u32 type_v_i, u32 page_vaddr, const u32* host_page, const u32* host_addr,
 			u64 vmap_raw, u32* checked, const CodeSnapshot* snap)
 			: m_tvv(type_v_v)
 			, m_tiv(type_i_v)
+			, m_tvi(type_v_i)
 			, m_page(page_vaddr)
 			, m_host(host_page)
 			, m_host_addr(host_addr)
@@ -5494,11 +5496,10 @@ namespace
 						f.i32_ne();
 						f.br_if(0);
 					}
-					f.i32_const(0);
-					f.i32_load8_u(Addr(&EEJit::g_trace));
+					if (EEJit::g_trace)
+						f.br(0);
 					f.i32_const(0);
 					f.i32_load8_u(Addr(intJitBiosHooksActive()));
-					f.i32_or();
 					f.br_if(0);
 					if (site >= 0)
 					{
@@ -5633,9 +5634,10 @@ namespace
 
 				WritebackAll();
 				const bool target_in_page = target != kAnyPc && in_page(target);
-				if (site < 0 && s_link && !target_in_page)
+				const bool target_const_aligned = target != kAnyPc && !(target & 3);
+				if (site < 0 && s_link && !target_const_aligned)
 				{
-					// Out-of-page or indirect branch: run branch end and directly dispatch target in one tail call.
+					// Indirect (JR/JALR) or unaligned branch: run branch end and directly dispatch target in one tail call.
 					if (target != kAnyPc)
 						f.i32_const(static_cast<s32>(target));
 					else
@@ -5691,12 +5693,39 @@ namespace
 						f.i32_const(0);
 						f.return_();
 					}
-					else
+					else if (target_in_page)
 					{
 						// In-page target: fast path guarantees cpuRegs.pc == target and cpuBlockCycles < 1<<20.
 						f.i32_eqz();
 						f.if_();
 						m_links.push_back({f.return_call_patchable(), target});
+						f.end();
+						f.return_call(kFnLookup);
+					}
+					else
+					{
+						// Cross-page constant aligned target: per-callsite s_pages lookup + return_call_indirect
+						// gives each JAL/J its own BTB slot instead of sharing kFnBranchEndLookup.
+						f.i32_eqz();
+						f.if_();
+						{
+							f.i32_const(0);
+							f.i32_load(Addr(&s_pages[target >> 12]));
+							f.local_tee(m_a);
+							f.if_();
+							{
+								f.local_get(m_a);
+								f.i32_load(target & 0xffc);
+								f.local_tee(m_a);
+								f.if_();
+								f.local_get(m_a);
+								f.return_call_indirect(m_tvi, 0);
+								f.end();
+							}
+							f.end();
+							f.i32_const(0);
+							f.return_();
+						}
 						f.end();
 						f.return_call(kFnLookup);
 					}
@@ -5777,25 +5806,28 @@ namespace
 			const u32 resume = likely ? pc + 8 : pc + 4;
 			if (tests)
 			{
-				// The interpreter's PC is pc + 4 here, or pc + 8 once a likely branch skipped its delay slot.
-				f.i32_const(0);
-				f.i32_const(static_cast<s32>(resume));
-				f.i32_store(Addr(&cpuRegs.pc));
-				f.i32_const(0);
-				f.i32_const(static_cast<s32>(code));
-				f.i32_store(Addr(&cpuRegs.code));
-				FlushCycles();
-				// intJitBranchTest() when it has something to do (EmitBranchDueFunction()), with the registers
-				// written back before and read again after (BIOS hooks, savestates).
-				f.call(kFnBranchDue);
+				// intJitBranchTest() only when an event/trace/BIOS hook is due; defer pc/code/cycle stores
+				// into the cold path so fallthrough branches keep accumulating cycles with zero memory stores.
+				EmitBranchDue(f);
 				f.if_unlikely();
-				const RegState saved_regs = SaveRegs();
-				WritebackAll();
-				CallVoid(FnIndex(&intJitBranchTest));
-				CheckPc(resume);
-				InvalidateAll();
-				Reconcile(saved_regs);
+				{
+					const RegState saved_regs = SaveRegs();
+					f.i32_const(0);
+					f.i32_const(static_cast<s32>(resume));
+					f.i32_store(Addr(&cpuRegs.pc));
+					f.i32_const(0);
+					f.i32_const(static_cast<s32>(code));
+					f.i32_store(Addr(&cpuRegs.code));
+					FlushCyclesSlowPath();
+					WritebackAll();
+					CallVoid(FnIndex(&intJitBranchTest));
+					CheckPc(resume);
+					InvalidateAll();
+					Reconcile(saved_regs);
+				}
 				f.end();
+				if (m_pending || m_cyc_dirty)
+					m_cyc_dirty = true;
 				m_fpu_clean = 0; // BIOS hooks or savestate load inside intJitBranchTest may have modified FPRs
 			}
 			m_next_pc = resume;
@@ -6111,7 +6143,7 @@ namespace
 		}
 
 	public:
-		u32 m_tvv, m_tiv;
+		u32 m_tvv, m_tiv, m_tvi;
 		u32 m_page;
 		const u32* m_host;
 		const u32* m_host_addr;
@@ -6489,11 +6521,13 @@ namespace
 	// Pushes whether intBranchTest() has something to do: the trace, an event due, or the BIOS hooks.
 	void EmitBranchDue(Function& f)
 	{
-		f.i32_const(0);
-		f.i32_load8_u(Addr(&EEJit::g_trace));
+		if (EEJit::g_trace)
+		{
+			f.i32_const(1);
+			return;
+		}
 		f.i32_const(0);
 		f.i32_load8_u(Addr(intJitBiosHooksActive()));
-		f.i32_or();
 		f.i32_const(0);
 		f.i64_load(Addr(&cpuRegs.cycle));
 		f.i32_const(0);
@@ -6633,16 +6667,7 @@ namespace
 		f.i32_store(Addr(&cpuRegs.branch));
 		EmitUpdateCyclesFromB(f, b, r, t, c, wl_extra, type_v_v);
 		// intBranchTest(), as intJitBranchTest(), when it has something to do (bios hooks already known 0 here).
-		f.i32_const(0);
-		f.i32_load8_u(Addr(&EEJit::g_trace));
-		f.local_get(c);
-		f.i32_const(0);
-		f.i64_load(Addr(&cpuRegs.nextEventCycle));
-		f.i64_sub();
-		f.i64_const(0);
-		f.i64_ge_s();
-		f.i32_or();
-		f.if_unlikely();
+		if (EEJit::g_trace)
 		{
 			f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
 			f.call_indirect(type_v_v, 0);
@@ -6654,7 +6679,28 @@ namespace
 				f.return_();
 			}
 		}
-		f.end();
+		else
+		{
+			f.local_get(c);
+			f.i32_const(0);
+			f.i64_load(Addr(&cpuRegs.nextEventCycle));
+			f.i64_sub();
+			f.i64_const(0);
+			f.i64_ge_s();
+			f.if_unlikely();
+			{
+				f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
+				f.call_indirect(type_v_v, 0);
+				if (and_lookup)
+					f.return_call(kFnLookup);
+				else
+				{
+					f.i32_const(1);
+					f.return_();
+				}
+			}
+			f.end();
+		}
 		if (and_lookup)
 		{
 			// Fast path: cpuRegs.pc == target and cpuBlockCycles < 1<<20; directly look up and tail-call target.
@@ -6886,7 +6932,7 @@ namespace
 				raw = vmv.raw();
 			}
 			std::vector<u32> next;
-			blocks.push_back(std::make_unique<BlockCompiler>(t_v_v, t_i_v, page, host, host_addr, raw, &checked[pcs.size()], snap));
+			blocks.push_back(std::make_unique<BlockCompiler>(t_v_v, t_i_v, t_v_i, page, host, host_addr, raw, &checked[pcs.size()], snap));
 			blocks.back()->Run(pc, &next);
 			pcs.push_back(pc);
 			for (u32 n : next)
