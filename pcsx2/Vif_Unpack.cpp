@@ -7,6 +7,10 @@
 #include "Vif_Dynarec.h"
 #include "MTVU.h"
 
+#ifdef ARCH_WASM
+#include <wasm_simd128.h>
+#endif
+
 enum UnpackOffset {
 	OFFSET_X = 0,
 	OFFSET_Y = 1,
@@ -451,6 +455,273 @@ static void setMasks(const vifStruct& vif, const VIFregisters& v)
 // a crap?  Really? :p
 //
 
+#ifdef ARCH_WASM
+static __fi v128_t wasmUnpackLoadVec(int upk, int usn, const u8* s)
+{
+	switch (upk)
+	{
+		case 0x00: // S-32
+			return wasm_v128_load32_splat(s);
+		case 0x01: // S-16
+			if (usn)
+			{
+				u16 v;
+				std::memcpy(&v, s, 2);
+				return wasm_i32x4_splat(static_cast<u32>(v));
+			}
+			else
+			{
+				s16 v;
+				std::memcpy(&v, s, 2);
+				return wasm_i32x4_splat(static_cast<s32>(v));
+			}
+		case 0x02: // S-8
+			return usn ? wasm_i32x4_splat(static_cast<u32>(*s)) :
+			             wasm_i32x4_splat(static_cast<s32>(static_cast<s8>(*s)));
+		case 0x04: // V2-32
+			return wasm_v128_load64_splat(s);
+		case 0x05: // V2-16
+		{
+			const v128_t raw = wasm_v128_load32_zero(s);
+			const v128_t ext = usn ? wasm_u32x4_extend_low_u16x8(raw) : wasm_i32x4_extend_low_i16x8(raw);
+			return wasm_i64x2_shuffle(ext, ext, 0, 0);
+		}
+		case 0x06: // V2-8
+			if (usn)
+				return wasm_i32x4_make(s[0], s[1], s[0], s[1]);
+			else
+			{
+				const s32 x = static_cast<s8>(s[0]), y = static_cast<s8>(s[1]);
+				return wasm_i32x4_make(x, y, x, y);
+			}
+		case 0x08: // V3-32 (reads 16B like UNPACK_V4)
+		case 0x0C: // V4-32
+			return wasm_v128_load(s);
+		case 0x09: // V3-16 (reads 8B like UNPACK_V4)
+		case 0x0D: // V4-16
+		{
+			const v128_t raw = wasm_v128_load64_zero(s);
+			return usn ? wasm_u32x4_extend_low_u16x8(raw) : wasm_i32x4_extend_low_i16x8(raw);
+		}
+		case 0x0A: // V3-8 (reads 4B like UNPACK_V4)
+		case 0x0E: // V4-8
+		{
+			const v128_t raw = wasm_v128_load32_zero(s);
+			return usn ? wasm_u32x4_extend_low_u16x8(wasm_u16x8_extend_low_u8x16(raw)) :
+			             wasm_i32x4_extend_low_i16x8(wasm_i16x8_extend_low_i8x16(raw));
+		}
+		case 0x0F: // V4-5
+		{
+			u16 d;
+			std::memcpy(&d, s, 2);
+			return wasm_i32x4_make((d & 0x001f) << 3, (d & 0x03e0) >> 2, (d & 0x7c00) >> 7, (d & 0x8000) >> 8);
+		}
+		default:
+			return wasm_i32x4_const_splat(0);
+	}
+}
+
+template <int idx>
+static bool wasmVifUnpackFast(vifStruct& vif, VIFregisters& vifRegs, const u8* data, int skipSize)
+{
+	const uint wl = vifRegs.cycle.wl;
+	if (wl == 0)
+		return false;
+
+	const int upk = vif.cmd & 0x0f;
+	const u32 vSize = nVifT[upk];
+	if (vSize == 0)
+		return false;
+
+	const bool doMask = (vif.cmd & 0x10) != 0;
+	const int usn = !!vif.usn;
+	const uint num = vifRegs.num;
+	const u32 mem_size = idx ? 0x4000 : 0x1000;
+	const u32 addr_mask = mem_size - 16;
+	u8* const vu_mem = vuRegs[idx].Mem;
+	u32 addr = vif.tag.addr;
+
+	// Fast path 1: unmasked contiguous V4-32 (memcpy).
+	if (!doMask && upk == 0x0C && skipSize == 0)
+	{
+		u32 remaining = num * 16;
+		while (remaining > 0)
+		{
+			const u32 offset = addr & addr_mask;
+			const u32 piece = std::min(remaining, mem_size - offset);
+			std::memcpy(vu_mem + offset, data, piece);
+			addr += piece;
+			data += piece;
+			remaining -= piece;
+		}
+		vif.tag.addr = addr;
+		vif.cl = num % wl;
+		vifRegs.num = 0;
+		return true;
+	}
+
+	// Build stack-local (thread-safe) per-cycle mask vectors when doMask is set.
+	v128_t m_data[4], m_keep[4], m_const[4];
+	u32 keep_any[4] = {};
+	if (doMask)
+	{
+		const uint ncyc = std::min<uint>(wl, 4);
+		for (uint c = 0; c < ncyc; c++)
+		{
+			u32 md[4], mk[4], mc[4];
+			u32 any_k = 0;
+			for (uint lane = 0; lane < 4; lane++)
+			{
+				const uint m = (vifRegs.mask >> (c * 8 + lane * 2)) & 3;
+				md[lane] = (m == 0) ? 0xffffffffu : 0u;
+				mk[lane] = (m == 3) ? 0xffffffffu : 0u;
+				mc[lane] = (m == 1) ? vif.MaskRow._u32[lane] : (m == 2) ? vif.MaskCol._u32[c] : 0u;
+				any_k |= mk[lane];
+			}
+			m_data[c] = wasm_v128_load(md);
+			m_keep[c] = wasm_v128_load(mk);
+			m_const[c] = wasm_v128_load(mc);
+			keep_any[c] = any_k;
+		}
+	}
+
+	auto run_format = [&](auto&& load_vec) {
+		if (!doMask && skipSize == 0)
+		{
+			u32 rem = num;
+			while (rem > 0)
+			{
+				const u32 off = addr & addr_mask;
+				const u32 chunk = std::min<u32>(rem, (mem_size - off) >> 4);
+				u8* dst = vu_mem + off;
+				for (u32 i = 0; i < chunk; i++, dst += 16, data += vSize)
+					wasm_v128_store(dst, load_vec(data));
+				addr += chunk * 16;
+				rem -= chunk;
+			}
+		}
+		else if (!doMask)
+		{
+			uint cl = 0;
+			for (u32 i = 0; i < num; i++, data += vSize)
+			{
+				wasm_v128_store(vu_mem + (addr & addr_mask), load_vec(data));
+				addr += 16;
+				if (++cl >= wl)
+				{
+					addr += skipSize;
+					cl = 0;
+				}
+			}
+		}
+		else if (wl == 1 && skipSize == 0)
+		{
+			const v128_t md0 = m_data[0], mk0 = m_keep[0], mc0 = m_const[0];
+			const bool has_keep = keep_any[0] != 0;
+			u32 rem = num;
+			while (rem > 0)
+			{
+				const u32 off = addr & addr_mask;
+				const u32 chunk = std::min<u32>(rem, (mem_size - off) >> 4);
+				u8* dst = vu_mem + off;
+				if (has_keep)
+				{
+					for (u32 i = 0; i < chunk; i++, dst += 16, data += vSize)
+					{
+						const v128_t v = load_vec(data);
+						const v128_t old = wasm_v128_load(dst);
+						wasm_v128_store(dst, wasm_v128_or(wasm_v128_or(wasm_v128_and(v, md0), mc0), wasm_v128_and(old, mk0)));
+					}
+				}
+				else
+				{
+					for (u32 i = 0; i < chunk; i++, dst += 16, data += vSize)
+						wasm_v128_store(dst, wasm_v128_or(wasm_v128_and(load_vec(data), md0), mc0));
+				}
+				addr += chunk * 16;
+				rem -= chunk;
+			}
+		}
+		else
+		{
+			uint cl = 0;
+			for (u32 i = 0; i < num; i++, data += vSize)
+			{
+				const uint c = cl < 3 ? cl : 3;
+				u8* const dst = vu_mem + (addr & addr_mask);
+				v128_t out = wasm_v128_or(wasm_v128_and(load_vec(data), m_data[c]), m_const[c]);
+				if (keep_any[c])
+					out = wasm_v128_or(out, wasm_v128_and(wasm_v128_load(dst), m_keep[c]));
+				wasm_v128_store(dst, out);
+				addr += 16;
+				if (++cl >= wl)
+				{
+					addr += skipSize;
+					cl = 0;
+				}
+			}
+		}
+	};
+
+	// Specialize the hottest formats so LLVM keeps the load/extend inline with zero switch inside the loop.
+	switch ((usn << 4) | upk)
+	{
+		case 0x00: case 0x10: // S-32
+			run_format([](const u8* s) { return wasm_v128_load32_splat(s); });
+			break;
+		case 0x02: // S-8 signed
+			run_format([](const u8* s) { return wasm_i32x4_splat(static_cast<s32>(static_cast<s8>(*s))); });
+			break;
+		case 0x12: // S-8 unsigned (hot in Silent Hill 2)
+			run_format([](const u8* s) { return wasm_i32x4_splat(static_cast<u32>(*s)); });
+			break;
+		case 0x05: // V2-16 signed (hot in SotC)
+			run_format([](const u8* s) {
+				const v128_t ext = wasm_i32x4_extend_low_i16x8(wasm_v128_load32_zero(s));
+				return wasm_i64x2_shuffle(ext, ext, 0, 0);
+			});
+			break;
+		case 0x15: // V2-16 unsigned
+			run_format([](const u8* s) {
+				const v128_t ext = wasm_u32x4_extend_low_u16x8(wasm_v128_load32_zero(s));
+				return wasm_i64x2_shuffle(ext, ext, 0, 0);
+			});
+			break;
+		case 0x04: case 0x14: // V2-32
+			run_format([](const u8* s) { return wasm_v128_load64_splat(s); });
+			break;
+		case 0x08: case 0x18: // V3-32
+		case 0x0C: case 0x1C: // V4-32
+			run_format([](const u8* s) { return wasm_v128_load(s); });
+			break;
+		case 0x09: case 0x0D: // V3-16 / V4-16 signed
+			run_format([](const u8* s) { return wasm_i32x4_extend_low_i16x8(wasm_v128_load64_zero(s)); });
+			break;
+		case 0x19: case 0x1D: // V3-16 / V4-16 unsigned
+			run_format([](const u8* s) { return wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero(s)); });
+			break;
+		case 0x0A: case 0x0E: // V3-8 / V4-8 signed
+			run_format([](const u8* s) {
+				return wasm_i32x4_extend_low_i16x8(wasm_i16x8_extend_low_i8x16(wasm_v128_load32_zero(s)));
+			});
+			break;
+		case 0x1A: case 0x1E: // V3-8 / V4-8 unsigned
+			run_format([](const u8* s) {
+				return wasm_u32x4_extend_low_u16x8(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s)));
+			});
+			break;
+		default:
+			run_format([upk, usn](const u8* s) { return wasmUnpackLoadVec(upk, usn, s); });
+			break;
+	}
+
+	vif.tag.addr = addr;
+	vif.cl = num % wl;
+	vifRegs.num = 0;
+	return true;
+}
+#endif
+
 // size - size of the packet fragment incoming from DMAC.
 template <int idx, bool doMode, bool isFill>
 __ri void _nVifUnpackLoop(const u8* data)
@@ -463,6 +734,14 @@ __ri void _nVifUnpackLoop(const u8* data)
 	const int skipSize = (vifRegs.cycle.cl - vifRegs.cycle.wl) * 16;
 
 	//DevCon.WriteLn("[%d][%d][%d][num=%d][upk=%d][cl=%d][bl=%d][skip=%d]", isFill, doMask, doMode, vifRegs.num, upkNum, vif.cl, blockSize, skipSize);
+
+#ifdef ARCH_WASM
+	if constexpr (!doMode && !isFill)
+	{
+		if (wasmVifUnpackFast<idx>(vif, vifRegs, data, skipSize))
+			return;
+	}
+#endif
 
 	if (!doMode && (vif.cmd & 0x10))
 		setMasks(vif, vifRegs);
@@ -479,32 +758,6 @@ __ri void _nVifUnpackLoop(const u8* data)
 
 	pxAssume(vif.cl == 0);
 	//pxAssume (vifRegs.cycle.wl > 0);
-
-#ifdef ARCH_WASM
-	// Unmasked V4-32 with CL == WL (the common way to upload vertices, STCYCL 1,1) writes each input
-	// quadword unchanged to consecutive VU addresses: copy them without the per-quadword call through
-	// VIFfuncTable (call_indirect on wasm), with the same address wrap and the same final state.
-	if (!doMode && !isFill && !(vif.cmd & 0x10) && upkNum == 0x0C && vifRegs.cycle.cl == vifRegs.cycle.wl)
-	{
-		// In at most two contiguous pieces: VU memory only wraps at its end (getVUptr()'s mask).
-		const uint wl = vifRegs.cycle.wl ? vifRegs.cycle.wl : 256;
-		const uint num = vifRegs.num;
-		const u32 mem_size = idx ? 0x4000 : 0x1000;
-		u32 remaining = num * 16;
-		while (remaining > 0)
-		{
-			const u32 offset = vif.tag.addr & (mem_size - 16);
-			const u32 piece = std::min(remaining, mem_size - offset);
-			std::memcpy(vuRegs[idx].Mem + offset, data, piece);
-			vif.tag.addr += piece;
-			data += piece;
-			remaining -= piece;
-		}
-		vif.cl = num % wl;
-		vifRegs.num = 0;
-		return;
-	}
-#endif
 
 	do
 	{
