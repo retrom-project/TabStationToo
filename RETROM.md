@@ -17,7 +17,10 @@ memory cards and boot save state in a fresh runtime instance before resuming exe
 
 Minimal C++ fork patches: configurable `WebDisc` read timeout (`-disc-timeout 0` lets Retrom Content
 I/O manage idle timeouts), VM pause/resume exports (`pcsx2web_set_paused` / `pcsx2web_is_paused`),
-and `ColorClip` mapping to core-spec filterable `RGBA16Float` in `GSDeviceWebGPU` (avoiding
-`RGBA16Unorm` `UnfilterableFloat` validation errors on `texture-formats-tier1` WebGPU adapters).
+`ColorClip` mapping to core-spec filterable `RGBA16Float` in `GSDeviceWebGPU` (avoiding
+`RGBA16Unorm` `UnfilterableFloat` validation errors on `texture-formats-tier1` WebGPU adapters),
+and `PS_TEX_UNORM8` channel swizzle (`(0, 0, 0, r)`) in `GSDeviceWebGPU` / `tfx.wgsl` so paletted
+`Format::UNorm8` (`R8Unorm`) textures return palette indices in `.a` as required by PCSX2's HW
+renderer (matching Vulkan/OpenGL/DX11 `UNorm8` swizzle behavior).
 
 Run `node --test pcsx2-wasm/retrom/*.test.mjs` for disc-bridge, checkpoint, and input regressions.

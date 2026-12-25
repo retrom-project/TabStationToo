@@ -52,6 +52,8 @@ jobs:
           source ~/emsdk/emsdk_env.sh >/dev/null
           tools/wasm/build-dependencies-wasm.sh deps-wasm
           rm -rf deps-build-wasm
+      - name: Run release metadata unit tests
+        run: python3 -B -m unittest discover -s .github/rpg-runtime -p 'test_*.py'
       - name: Build and test Retrom core candidate
         env:
           EMSDK_ROOT: /home/runner/emsdk

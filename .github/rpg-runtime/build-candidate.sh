@@ -30,7 +30,8 @@ source "$emsdk_root/emsdk_env.sh" >/dev/null
 
 cmake_bin="${CMAKE_BIN:-${workspace_tools:+$workspace_tools/cmake-4.4.4-linux-x64/bin/cmake}}"
 if [[ -n "$cmake_bin" && -x "$cmake_bin" ]]; then
-  export PATH="$(dirname "$cmake_bin"):$PATH"
+  cmake_dir=$(dirname "$cmake_bin")
+  export PATH="$cmake_dir:$PATH"
 fi
 
 node_bin="${EMSDK_NODE:-$(command -v node)}"
@@ -58,8 +59,9 @@ fi
 esbuild_bin="${ESBUILD_BIN:-}"
 if [[ -z "$esbuild_bin" && -n "$workspace_tools" ]]; then
   ws_root="$(dirname "$workspace_tools")"
-  if [[ -x "$ws_root/project/retrom-runtime/node_modules/.bin/esbuild" ]]; then
-    esbuild_bin="$ws_root/project/retrom-runtime/node_modules/.bin/esbuild"
+  candidate_esbuild="$ws_root/project/retrom-runtime/node_modules/.bin/esbuild"
+  if [[ -x "$candidate_esbuild" && "$("$candidate_esbuild" --version 2>/dev/null || true)" == "0.27.0" ]]; then
+    esbuild_bin="$candidate_esbuild"
   fi
 fi
 if [[ -z "$esbuild_bin" || ! -x "$esbuild_bin" ]]; then

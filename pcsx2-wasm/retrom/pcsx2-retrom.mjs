@@ -80,6 +80,7 @@ export async function createRetromPcsx2(options) {
   let audioNode = null;
   let volume = 1;
   let paused = false;
+  let checkpointInFlight = false;
   let memcardStatusPtr = 0;
   let memcardReqSeq = 0;
   const reader = options.content.disc;
@@ -148,6 +149,9 @@ export async function createRetromPcsx2(options) {
       audioCtx = null;
     }
     gainNode = null;
+    if (win.Module === module) {
+      try { delete win.Module; } catch { win.Module = undefined; }
+    }
     scriptEl?.remove();
     scriptEl = null;
     canvas.remove();
@@ -346,6 +350,7 @@ export async function createRetromPcsx2(options) {
       dataUrl,
       args,
       onFramePort,
+      onModule: (mod) => { module = mod; },
       onAbort: () => reportFailure(Error('PCSX2_CORE_ABORTED')),
       signal: options.signal,
       onScript: (el) => { scriptEl = el; },
@@ -494,22 +499,47 @@ export async function createRetromPcsx2(options) {
       input?.resume();
     },
     async checkpoint() {
-      const wasPaused = paused;
-      input?.pause();
-      if (!wasPaused) {
-        await setVmPaused(true);
+      if (stopped || failure) {
+        throw failure ?? Error('PCSX2_RUNTIME_EXITED');
       }
+      if (checkpointInFlight) {
+        throw Error('PCSX2_CHECKPOINT_BUSY');
+      }
+      checkpointInFlight = true;
+      const wasPaused = paused;
       const statePath = '/states/checkpoint.p2s';
+      let pausedInput = false;
+      let pausedVm = false;
+      let failed = false;
       try {
+        input?.pause();
+        pausedInput = true;
+        if (!wasPaused) {
+          await setVmPaused(true);
+          pausedVm = true;
+        }
         await waitMemcardIdle();
         await runStateOp(true, statePath);
         const files = captureCheckpointFiles(module.FS, statePath);
         return encodeCheckpoint(files, options.disc.sha256);
+      } catch (error) {
+        failed = true;
+        throw error;
       } finally {
         try { module.FS.unlink(statePath); } catch {}
-        if (!wasPaused && !stopped) {
-          await setVmPaused(false);
-          input?.resume();
+        try {
+          if (pausedVm && !paused && !stopped && !failure) {
+            await setVmPaused(false);
+          }
+          if (pausedInput && !wasPaused && !paused && !stopped && !failure) {
+            input?.resume();
+          }
+        } catch (resumeError) {
+          if (!failed) {
+            throw resumeError;
+          }
+        } finally {
+          checkpointInFlight = false;
         }
       }
     },
@@ -517,15 +547,24 @@ export async function createRetromPcsx2(options) {
       canvas.toBlob((blob) => (blob?.size ? resolve(blob) : reject(Error('PCSX2_SCREENSHOT_FAILED'))), 'image/png');
     }),
     setVolume(value) {
+      if (stopped) {
+        return;
+      }
       volume = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 1));
       if (gainNode) {
         gainNode.gain.value = volume;
       }
+      if (volume > 0 && !paused) {
+        unlockAudio();
+      }
     },
     setVideoMode(mode) {
+      if (stopped || !module?._pcsx2web_set_crisp) {
+        return;
+      }
       const crisp = mode === 'pixel';
       module._pcsx2web_set_crisp(crisp ? 1 : 0);
-      canvas.style.imageRendering = crisp ? 'pixelated' : 'auto';
+      canvas.style.setProperty('image-rendering', crisp ? 'pixelated' : 'auto', 'important');
     },
     stop,
   };
@@ -573,6 +612,7 @@ function loadEmscriptenModule(win, config) {
       },
     };
     win.Module = Module;
+    config.onModule?.(Module);
 
     const script = win.document.createElement('script');
     script.src = config.jsUrl;

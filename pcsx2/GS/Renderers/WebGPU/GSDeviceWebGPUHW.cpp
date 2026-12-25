@@ -112,7 +112,14 @@ size_t GSDeviceWebGPU::TFXPipelineKeyHash::operator()(const TFXPipelineKey& k) c
 {
 	size_t h = 0;
 	HashCombine(h, k.ps.key_lo, k.ps.key_hi, k.blend, k.vs, k.dss, k.cms, k.topology, static_cast<u32>(k.rt_format),
-		static_cast<u32>(k.ds_format));
+		static_cast<u32>(k.ds_format), k.tex_unorm8);
+	return h;
+}
+
+size_t GSDeviceWebGPU::TFXFSKeyHash::operator()(const TFXFSKey& k) const
+{
+	size_t h = 0;
+	HashCombine(h, k.ps.key_lo, k.ps.key_hi, k.tex_unorm8);
 	return h;
 }
 
@@ -348,12 +355,13 @@ static WGSLPreprocessor::Macros TFXVertexMacros(GSHWDrawConfig::VSSelector sel)
 }
 
 // The macro list of GSDeviceVK::GetTFXFragmentShader.
-static WGSLPreprocessor::Macros TFXFragmentMacros(const GSHWDrawConfig::PSSelector& sel)
+static WGSLPreprocessor::Macros TFXFragmentMacros(const GSHWDrawConfig::PSSelector& sel, bool tex_unorm8 = false)
 {
 	WGSLPreprocessor::Macros macros;
-	macros.reserve(64);
+	macros.reserve(65);
 	auto add = [&macros](const char* n, u32 v) { macros.emplace_back(n, std::to_string(v)); };
 	macros.emplace_back("FRAGMENT_SHADER", "1");
+	add("PS_TEX_UNORM8", tex_unorm8 ? 1u : 0u);
 	add("PS_FST", sel.fst);
 	add("PS_WMS", sel.wms);
 	add("PS_WMT", sel.wmt);
@@ -435,20 +443,21 @@ WGPUShaderModule GSDeviceWebGPU::GetTFXVertexModule(GSHWDrawConfig::VSSelector s
 	return mod;
 }
 
-WGPUShaderModule GSDeviceWebGPU::GetTFXFragmentModule(const GSHWDrawConfig::PSSelector& sel)
+WGPUShaderModule GSDeviceWebGPU::GetTFXFragmentModule(const GSHWDrawConfig::PSSelector& sel, bool tex_unorm8)
 {
-	const auto it = m_tfx_fs_modules.find(sel);
+	const TFXFSKey fs_key{sel, tex_unorm8 ? 1u : 0u};
+	const auto it = m_tfx_fs_modules.find(fs_key);
 	if (it != m_tfx_fs_modules.end())
 		return it->second;
 
-	const WGSLPreprocessor::Macros macros = TFXFragmentMacros(sel);
+	const WGSLPreprocessor::Macros macros = TFXFragmentMacros(sel, tex_unorm8);
 
 	std::string error;
 	const std::string code = WGSLPreprocessor::Process(m_tfx_source, macros, &error);
 	if (!error.empty())
-		Console.ErrorFmt("WebGPU: tfx.wgsl (fragment {:016x}_{:016x}): {}", sel.key_hi, sel.key_lo, error);
-	WGPUShaderModule mod = CreateShaderModule(fmt::format("tfx ps {:016x}_{:016x}", sel.key_hi, sel.key_lo).c_str(), code);
-	m_tfx_fs_modules.emplace(sel, mod);
+		Console.ErrorFmt("WebGPU: tfx.wgsl (fragment {:016x}_{:016x} u{}): {}", sel.key_hi, sel.key_lo, fs_key.tex_unorm8, error);
+	WGPUShaderModule mod = CreateShaderModule(fmt::format("tfx ps {:016x}_{:016x} u{}", sel.key_hi, sel.key_lo, fs_key.tex_unorm8).c_str(), code);
+	m_tfx_fs_modules.emplace(fs_key, mod);
 	return mod;
 }
 
@@ -462,6 +471,7 @@ GSDeviceWebGPU::TFXPipelineKey GSDeviceWebGPU::MakeTFXKey(const GSHWDrawConfig& 
 	key.topology = static_cast<u8>(config.topology);
 	key.rt_format = rt ? rt->GetNativeFormat() : WGPUTextureFormat_Undefined;
 	key.ds_format = ds ? ds->GetNativeFormat() : WGPUTextureFormat_Undefined;
+	key.tex_unorm8 = (config.tex && config.tex->GetFormat() == GSTexture::Format::UNorm8) ? 1u : 0u;
 
 	if (!ds)
 		dss = GSHWDrawConfig::DepthStencilSelector::NoDepth();
@@ -499,9 +509,9 @@ GSDeviceWebGPU::TFXPipelineKey GSDeviceWebGPU::MakeTFXKey(const GSHWDrawConfig& 
 
 std::string GSDeviceWebGPU::TFXPipelineLabel(const TFXPipelineKey& key)
 {
-	return fmt::format("tfx {:02x}/{:016x}_{:016x} b{:08x} d{:02x} m{:x} t{} rt{} ds{}", key.vs, key.ps.key_hi,
+	return fmt::format("tfx {:02x}/{:016x}_{:016x} b{:08x} d{:02x} m{:x} t{} rt{} ds{} u{}", key.vs, key.ps.key_hi,
 		key.ps.key_lo, key.blend, key.dss, key.cms, key.topology, static_cast<int>(key.rt_format),
-		static_cast<int>(key.ds_format));
+		static_cast<int>(key.ds_format), key.tex_unorm8);
 }
 
 GSDeviceWebGPU::PendingTFXPipeline GSDeviceWebGPU::StartTFXPipeline(const TFXPipelineKey& key, bool prewarm)
@@ -518,7 +528,7 @@ GSDeviceWebGPU::PendingTFXPipeline GSDeviceWebGPU::StartTFXPipeline(const TFXPip
 	const GSHWDrawConfig::DepthStencilSelector dss(key.dss);
 
 	WGPUShaderModule vsm = GetTFXVertexModule(vs);
-	WGPUShaderModule fsm = GetTFXFragmentModule(key.ps);
+	WGPUShaderModule fsm = GetTFXFragmentModule(key.ps, key.tex_unorm8 != 0);
 	if (!vsm || !fsm)
 		return p;
 
@@ -851,7 +861,8 @@ bool GSDeviceWebGPU::IsUsableStoredTFXKey(const TFXPipelineKey& key) const
 	k.topology = key.topology;
 	k.rt_format = key.rt_format;
 	k.ds_format = key.ds_format;
-	if (!(k == key) || key.topology > 2 ||
+	k.tex_unorm8 = key.tex_unorm8;
+	if (!(k == key) || key.topology > 2 || key.tex_unorm8 > 1 ||
 		(key.rt_format == WGPUTextureFormat_Undefined && key.ds_format == WGPUTextureFormat_Undefined))
 		return false;
 
@@ -876,7 +887,7 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 	// each selector bit turns on, the blend, depth and colour mask fields each bit sets, and the texture
 	// format values. TFX_KEY_FORMAT covers the code: bump it when MakeTFXKey() or StartTFXPipeline()
 	// change how a key maps to a pipeline.
-	static constexpr u32 TFX_KEY_FORMAT = 1;
+	static constexpr u32 TFX_KEY_FORMAT = 2;
 	u64 h = 0xcbf29ce484222325ull;
 	auto bytes = [&h](const void* data, size_t size) {
 		for (size_t i = 0; i < size; i++)
@@ -904,7 +915,7 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 	for (const void* field : {static_cast<const void*>(&k.ps), static_cast<const void*>(&k.blend),
 			 static_cast<const void*>(&k.vs), static_cast<const void*>(&k.dss), static_cast<const void*>(&k.cms),
 			 static_cast<const void*>(&k.topology), static_cast<const void*>(&k.rt_format),
-			 static_cast<const void*>(&k.ds_format)})
+			 static_cast<const void*>(&k.ds_format), static_cast<const void*>(&k.tex_unorm8)})
 		value(static_cast<u32>(static_cast<const u8*>(field) - base));
 	bytes(m_tfx_source.data(), m_tfx_source.size());
 
@@ -915,8 +926,9 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 			ps.key_lo = 1ull << bit;
 		else
 			ps.key_hi = 1ull << (bit - 64);
-		macros(bit, TFXFragmentMacros(ps));
+		macros(bit, TFXFragmentMacros(ps, false));
 	}
+	macros(128, TFXFragmentMacros(GSHWDrawConfig::PSSelector{}, true));
 	for (u32 bit = 0; bit < 8; bit++)
 		macros(bit, TFXVertexMacros(GSHWDrawConfig::VSSelector(static_cast<u8>(1u << bit))));
 	for (u32 bit = 0; bit < 32; bit++)

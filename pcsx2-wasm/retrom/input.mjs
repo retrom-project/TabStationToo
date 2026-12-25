@@ -158,7 +158,11 @@ export function bindInput(module, canvas, win, onGesture) {
         }
       }
       for (const name of inputIds.keys()) {
-        sendIfChanged(port, name, values[name] ?? 0);
+        const val = values[name] ?? 0;
+        if (active && val > 0 && (lastSent[port].get(name) ?? 0) === 0) {
+          onGesture?.();
+        }
+        sendIfChanged(port, name, val);
       }
     }
     rafId = win.requestAnimationFrame(tick);
