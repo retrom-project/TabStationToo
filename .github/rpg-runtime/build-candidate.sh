@@ -74,9 +74,12 @@ if [[ -z "$esbuild_bin" || ! -x "$esbuild_bin" ]]; then
   esbuild_bin="$bundler_dir/node_modules/.bin/esbuild"
 fi
 
-"$esbuild_bin" "$root/pcsx2-wasm/retrom/pcsx2-retrom.mjs" \
-  --bundle --format=esm --platform=browser --target=es2022 \
-  --outfile="$output/pcsx2-retrom.mjs"
+(
+  cd "$root"
+  "$esbuild_bin" pcsx2-wasm/retrom/pcsx2-retrom.mjs \
+    --bundle --format=esm --platform=browser --target=es2022 \
+    --outfile="$output/pcsx2-retrom.mjs"
+)
 
 cp "$build_dir/bin/pcsx2-wasm.js" "$build_dir/bin/pcsx2-wasm.wasm" "$build_dir/bin/pcsx2-wasm.data" "$output/"
 python3 "$root/.github/rpg-runtime/licenses.py" "$root" "$output/LICENSE" "$emsdk_root/upstream/emscripten/LICENSE"
