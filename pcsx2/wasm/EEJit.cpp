@@ -143,11 +143,13 @@ namespace
 	using BlockFn = int (*)();
 	constexpr u32 kAnyPc = 1; // Leave(): an exit to whatever cpuRegs.pc is
 
-	// Each module's first functions: the branch end and the branch test's condition (EmitBranchEndFunction() and
-	// EmitBranchDueFunction()), then its blocks, then the lookup (EmitLookup()).
+	// Each module's first functions: the branch end (returns 0 on fast path, 1 if an event/exception ran), the
+	// branch test's condition, the out-of-module lookup, and the combined branch-end+lookup, then its blocks.
 	constexpr u32 kFnBranchEnd = 0;
 	constexpr u32 kFnBranchDue = 1;
-	constexpr u32 kFnFirstBlock = 2;
+	constexpr u32 kFnLookup = 2;
+	constexpr u32 kFnBranchEndLookup = 3;
+	constexpr u32 kFnFirstBlock = 4;
 
 	struct Group
 	{
@@ -1705,7 +1707,7 @@ namespace
 				m_links.push_back({f.return_call_patchable(), target});
 				f.end();
 			}
-			m_links.push_back({f.return_call_patchable(), kAnyPc});
+			f.return_call(kFnLookup);
 		}
 
 		void CountStat(const char* name)
@@ -4634,7 +4636,8 @@ namespace
 		}
 
 		// A taken branch after its delay slot, with cpuBlockCycles written: intJitBranchEnd(target)
-		// (EmitBranchEndFunction()). `target` is the branch target, or kAnyPc for m_j's.
+		// (EmitBranchEndFunction()). Pushes 0 on the fast path (cpuRegs.pc == target and cpuBlockCycles < 1<<20),
+		// or 1 if an event/exception/slow path ran.
 		void EmitBranchEnd(u32 target)
 		{
 			if (target != kAnyPc)
@@ -4714,28 +4717,75 @@ namespace
 				EmitDelaySlot(pc + 4);
 				FlushCycles();
 				WritebackAll();
-				EmitBranchEnd(target);
-				if (const s32 site = target == btarget && SpinClassOf(d.kind) == SpinClass::Branch ? AddSpinSite(pc, btarget) : -1;
-					site >= 0)
+				const s32 site = (target == btarget && SpinClassOf(d.kind) == SpinClass::Branch) ? AddSpinSite(pc, btarget) : -1;
+				const bool target_in_page = target != kAnyPc && in_page(target);
+				if (site < 0 && s_link && !target_in_page)
 				{
-					// The site's wait (s_spin_wait) counted down here; SpinTry() when it is 0.
-					const u32 wait = static_cast<u32>(reinterpret_cast<uptr>(&s_spin_wait[site]));
-					f.i32_const(0);
-					f.i32_load(wait);
-					f.if_();
-					f.i32_const(0);
-					f.i32_const(0);
-					f.i32_load(wait);
-					f.i32_const(1);
-					f.i32_sub();
-					f.i32_store(wait);
-					f.else_();
-					f.i32_const(site);
-					f.i32_const(static_cast<s32>(FnIndex(&SpinTry)));
-					f.call_indirect(m_tiv, 0);
-					f.end();
+					// Out-of-page or indirect branch: run branch end and directly dispatch target in one tail call.
+					if (target != kAnyPc)
+						f.i32_const(static_cast<s32>(target));
+					else
+						f.local_get(m_j);
+					f.return_call(kFnBranchEndLookup);
 				}
-				Leave(target, false);
+				else
+				{
+					EmitBranchEnd(target);
+					if (site >= 0)
+					{
+						f.local_set(m_a);
+						// The site's wait (s_spin_wait) counted down here; SpinTry() when it is 0.
+						const u32 wait = static_cast<u32>(reinterpret_cast<uptr>(&s_spin_wait[site]));
+						f.i32_const(0);
+						f.i32_load(wait);
+						f.if_();
+						f.i32_const(0);
+						f.i32_const(0);
+						f.i32_load(wait);
+						f.i32_const(1);
+						f.i32_sub();
+						f.i32_store(wait);
+						f.else_();
+						f.i32_const(site);
+						f.i32_const(static_cast<s32>(FnIndex(&SpinTry)));
+						f.call_indirect(m_tiv, 0);
+						f.i32_const(1);
+						f.local_set(m_a);
+						f.end();
+						if (!s_link)
+						{
+							f.i32_const(0);
+							f.return_();
+						}
+						else
+						{
+							if (target_in_page)
+							{
+								f.local_get(m_a);
+								f.i32_eqz();
+								f.if_();
+								m_links.push_back({f.return_call_patchable(), target});
+								f.end();
+							}
+							f.return_call(kFnLookup);
+						}
+					}
+					else if (!s_link)
+					{
+						f.drop();
+						f.i32_const(0);
+						f.return_();
+					}
+					else
+					{
+						// In-page target: fast path guarantees cpuRegs.pc == target and cpuBlockCycles < 1<<20.
+						f.i32_eqz();
+						f.if_();
+						m_links.push_back({f.return_call_patchable(), target});
+						f.end();
+						f.return_call(kFnLookup);
+					}
+				}
 				m_pending = saved_pending;
 				m_cyc_dirty = saved_dirty;
 				Regs() = saved_regs;
@@ -5074,38 +5124,178 @@ namespace
 		s_generation++;
 	}
 
-	// intUpdateCPUCycles(). With an EE cycle rate of 0, here: cpuRegs.cycle += max(cpuBlockCycles >> 3, 1), and
-	// cpuBlockCycles keeps its low 3 bits. With another rate (the EE underclock or overclock speedhack), the
-	// interpreter's own function. `tmp`: an i32 local.
-	void EmitUpdateCycles(Function& f, u32 tmp, u32 type_v_v)
+	// intUpdateCPUCycles() (pcsx2/Interpreter.cpp) inline for all standard EE cycle rates [-99..3], leaving the
+	// updated cpuRegs.cycle in local `c`. `b`, `r`, `t` are scratch i32 locals.
+	void EmitUpdateCycles(Function& f, u32 b, u32 r, u32 t, u32 c, u32 type_v_v)
 	{
 		const u32 bc = Addr(intJitBlockCycles());
 		f.i32_const(0);
+		f.i32_load(bc);
+		f.local_set(b);
+		f.i32_const(0);
 		f.i32_load8_s(Addr(&EmuConfig.Speedhacks.EECycleRate));
-		f.if_();
-		f.i32_const(static_cast<s32>(FnIndex(&intUpdateCPUCycles)));
-		f.call_indirect(type_v_v, 0);
-		f.else_();
-		f.i32_const(0);
-		f.i32_const(0);
-		f.i64_load(Addr(&cpuRegs.cycle));
-		f.i32_const(0);
-		f.i32_load(bc);
-		f.i32_const(3);
-		f.i32_shr_u();
-		f.local_tee(tmp);
+		f.local_tee(r);
+		f.i32_eqz();
+		f.local_get(b);
+		f.i32_const(40);
+		f.i32_le_u();
+		f.local_get(r);
 		f.i32_const(1);
-		f.local_get(tmp);
-		f.select();
-		f.i64_extend_i32_u();
-		f.i64_add();
-		f.i64_store(Addr(&cpuRegs.cycle));
-		f.i32_const(0);
-		f.i32_const(0);
-		f.i32_load(bc);
-		f.i32_const(7);
+		f.i32_le_s();
 		f.i32_and();
-		f.i32_store(bc);
+		f.i32_or();
+		f.if_();
+		{
+			// Fast path: cyclerate == 0, or (cpuBlockCycles <= 40 && cyclerate <= 1).
+			f.local_get(b);
+			f.i32_const(3);
+			f.i32_shr_u();
+			f.local_tee(t);
+			f.i32_const(1);
+			f.local_get(t);
+			f.select();
+			f.i64_extend_i32_u();
+			f.i32_const(0);
+			f.i64_load(Addr(&cpuRegs.cycle));
+			f.i64_add();
+			f.local_set(c);
+			f.i32_const(0);
+			f.local_get(c);
+			f.i64_store(Addr(&cpuRegs.cycle));
+			f.i32_const(0);
+			f.local_get(b);
+			f.i32_const(7);
+			f.i32_and();
+			f.i32_store(bc);
+		}
+		f.else_();
+		{
+			f.local_get(r);
+			f.i32_const(-99);
+			f.i32_ge_s();
+			f.local_get(r);
+			f.i32_const(3);
+			f.i32_le_s();
+			f.i32_and();
+			f.if_();
+			{
+				f.local_get(r);
+				f.i32_const(1);
+				f.i32_eq();
+				f.if_();
+				{
+					// cyclerate == 1 (b > 40): (u32)((float)(b >> 3) / 1.3f).
+					f.local_get(b);
+					f.i32_const(3);
+					f.i32_shr_u();
+					f.f32_convert_i32_u();
+					f.f32_const(1.3f);
+					f.f32_div();
+					f.i32_trunc_f32_u();
+					f.local_set(t);
+				}
+				f.else_();
+				{
+					f.local_get(r);
+					f.i32_const(1);
+					f.i32_gt_s();
+					f.if_();
+					{
+						// cyclerate == 2 or 3: lowcycles ? (b >> 3) : (b >> (2 + r)).
+						f.local_get(b);
+						f.i32_const(3);
+						f.local_get(r);
+						f.i32_const(2);
+						f.i32_add();
+						f.local_get(b);
+						f.i32_const(40);
+						f.i32_le_u();
+						f.select();
+						f.i32_shr_u();
+						f.local_set(t);
+					}
+					f.else_();
+					{
+						f.local_get(r);
+						f.i32_const(-1);
+						f.i32_eq();
+						f.if_();
+						{
+							// cyclerate == -1 (b > 40): ((b <= 80 || b > 168 ? 5 : 7) * b) >> 5.
+							f.i32_const(7);
+							f.i32_const(5);
+							f.local_get(b);
+							f.i32_const(81);
+							f.i32_sub();
+							f.i32_const(87);
+							f.i32_le_u();
+							f.select();
+							f.local_get(b);
+							f.i32_mul();
+							f.i32_const(5);
+							f.i32_shr_u();
+							f.local_set(t);
+						}
+						f.else_();
+						{
+							// cyclerate in [-99..-2] (b > 40): ((3 - 2*r) * b) >> 5.
+							f.i32_const(3);
+							f.local_get(r);
+							f.i32_const(1);
+							f.i32_shl();
+							f.i32_sub();
+							f.local_get(b);
+							f.i32_mul();
+							f.i32_const(5);
+							f.i32_shr_u();
+							f.local_set(t);
+						}
+						f.end();
+					}
+					f.end();
+				}
+				f.end();
+
+				f.local_get(t);
+				f.i32_const(1);
+				f.local_get(t);
+				f.select();
+				f.i64_extend_i32_u();
+				f.i32_const(0);
+				f.i64_load(Addr(&cpuRegs.cycle));
+				f.i64_add();
+				f.local_set(c);
+				f.i32_const(0);
+				f.local_get(c);
+				f.i64_store(Addr(&cpuRegs.cycle));
+
+				f.i32_const(0);
+				f.local_get(b);
+				f.i32_const(1);
+				f.local_get(r);
+				f.i32_const(2);
+				f.i32_add();
+				f.i32_shl();
+				f.i32_const(1);
+				f.i32_sub();
+				f.i32_const(7);
+				f.local_get(r);
+				f.i32_const(1);
+				f.i32_gt_s();
+				f.select();
+				f.i32_and();
+				f.i32_store(bc);
+			}
+			f.else_();
+			{
+				f.i32_const(static_cast<s32>(FnIndex(&intUpdateCPUCycles)));
+				f.call_indirect(type_v_v, 0);
+				f.i32_const(0);
+				f.i64_load(Addr(&cpuRegs.cycle));
+				f.local_set(c);
+			}
+			f.end();
+		}
 		f.end();
 	}
 
@@ -5152,79 +5342,86 @@ namespace
 	// target as the last branch, with the WaitLoop speedhack) that may be skipped: the BIOS idle loop at 0x81fc0, a
 	// branch to the word after its delay slot, or a loop of up to 10 words whose first one has no physical pointer
 	// (PSM(target) == 0, vtlb_GetPhyPtr()). The JIT only runs from intExecute(), so Cpu is the interpreter there.
-	// (target) -> ().
-	Function EmitBranchEndFunction(u32 type_v_v, u32 type_i_v)
+	// When `and_lookup` is false: (target) -> (i32) returning 0 on fast path (pc==target && bc < 1<<20), 1 otherwise.
+	// When `and_lookup` is true: (target) -> (i32) directly dispatching `target` via s_pages on the fast path, or
+	// tail-calling kFnLookup on the slow/event path.
+	Function EmitBranchEndFunction(u32 type_v_v, u32 type_i_v, bool and_lookup, u32 type_v_i)
 	{
 		Function f(1);
 		const u32 target = 0;
 		const u32 t = f.local(ValType::I32);
+		const u32 b = f.local(ValType::I32);
+		const u32 r = f.local(ValType::I32);
 		const u32 v = f.local(ValType::I64);
+		const u32 c = f.local(ValType::I64);
 		f.block(); // slow
+		const u32 slow_depth = f.depth();
 		f.i32_const(0);
 		f.i32_load(Addr(&cpuRegs.branch));
 		f.i32_eqz();
 		f.i32_const(0);
 		f.i32_load8_u(Addr(intJitBiosHooksActive()));
 		f.i32_or();
-		f.br_if(0);
-		// The wait loop test: intLastBranchTo == target && WaitLoop.
+		f.br_if(f.depth() - slow_depth);
+		// The wait loop test: intLastBranchTo == target && WaitLoop (rare, so avoid loading Speedhacks unless equal).
 		f.i32_const(0);
 		f.i32_load(Addr(intJitLastBranchTo()));
 		f.local_get(target);
 		f.i32_eq();
-		f.i32_const(0);
-		f.i32_load(Addr(&EmuConfig.Speedhacks.bitset));
-		f.i32_const(static_cast<s32>(WaitLoopBit()));
-		f.i32_and();
-		f.i32_const(0);
-		f.i32_ne();
-		f.i32_and();
-		f.if_();
+		f.if_unlikely();
 		{
-			f.local_get(target);
-			f.i32_const(0x81fc0);
-			f.i32_eq();
-			f.br_if(1);
-			// t = cpuRegs.pc - target (cpuRegs.pc: after the delay slot)
 			f.i32_const(0);
-			f.i32_load(Addr(&cpuRegs.pc));
-			f.local_get(target);
-			f.i32_sub();
-			f.local_tee(t);
-			f.i32_eqz();
-			f.br_if(1);
-			f.local_get(t);
-			f.i32_const(4 * 10);
-			f.i32_lt_u();
+			f.i32_load(Addr(&EmuConfig.Speedhacks.bitset));
+			f.i32_const(static_cast<s32>(WaitLoopBit()));
+			f.i32_and();
 			f.if_();
 			{
-				// PSM(target) == 0: a handler, or a null pointer. (target & 0x1fffffff) < VTLB_PMAP_SZ.
-				static_assert(VTLB_PMAP_SZ == 0x20000000);
 				f.local_get(target);
-				f.i32_const(0x1fffffff);
-				f.i32_and();
+				f.i32_const(0x81fc0);
+				f.i32_eq();
+				f.br_if(f.depth() - slow_depth);
+				// t = cpuRegs.pc - target (cpuRegs.pc: after the delay slot)
+				f.i32_const(0);
+				f.i32_load(Addr(&cpuRegs.pc));
+				f.local_get(target);
+				f.i32_sub();
 				f.local_tee(t);
-				f.i32_const(VTLB_PAGE_BITS);
-				f.i32_shr_u();
-				f.i32_const(3);
-				f.i32_shl();
-				f.i64_load(Addr(&vtlbdata.pmap[0]));
-				f.local_tee(v);
-				f.i64_const(0);
-				f.i64_lt_s();
-				f.local_get(v);
-				f.i32_wrap_i64();
-				f.local_get(t);
-				f.i32_const(VTLB_PAGE_MASK);
-				f.i32_and();
-				f.i32_add();
 				f.i32_eqz();
-				f.i32_or();
-				f.br_if(2);
+				f.br_if(f.depth() - slow_depth);
+				f.local_get(t);
+				f.i32_const(4 * 10);
+				f.i32_lt_u();
+				f.if_();
+				{
+					// PSM(target) == 0: a handler, or a null pointer. (target & 0x1fffffff) < VTLB_PMAP_SZ.
+					static_assert(VTLB_PMAP_SZ == 0x20000000);
+					f.local_get(target);
+					f.i32_const(0x1fffffff);
+					f.i32_and();
+					f.local_tee(t);
+					f.i32_const(VTLB_PAGE_BITS);
+					f.i32_shr_u();
+					f.i32_const(3);
+					f.i32_shl();
+					f.i64_load(Addr(&vtlbdata.pmap[0]));
+					f.local_tee(v);
+					f.i64_const(0);
+					f.i64_lt_s();
+					f.local_get(v);
+					f.i32_wrap_i64();
+					f.local_get(t);
+					f.i32_const(VTLB_PAGE_MASK);
+					f.i32_and();
+					f.i32_add();
+					f.i32_eqz();
+					f.i32_or();
+					f.br_if(f.depth() - slow_depth);
+				}
+				f.end();
+				// Not skipped: _doBranch_afterDelaySlot() still updates the cycles.
+				EmitUpdateCycles(f, b, r, t, c, type_v_v);
 			}
 			f.end();
-			// Not skipped: _doBranch_afterDelaySlot() still updates the cycles.
-			EmitUpdateCycles(f, t, type_v_v);
 		}
 		f.end();
 		// intLastBranchTo = cpuRegs.pc = target; cpuRegs.branch = 0.
@@ -5237,18 +5434,77 @@ namespace
 		f.i32_const(0);
 		f.i32_const(0);
 		f.i32_store(Addr(&cpuRegs.branch));
-		EmitUpdateCycles(f, t, type_v_v);
-		// intBranchTest(), as intJitBranchTest(), when it has something to do.
-		EmitBranchDue(f);
-		f.if_();
-		f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
-		f.call_indirect(type_v_v, 0);
+		EmitUpdateCycles(f, b, r, t, c, type_v_v);
+		// intBranchTest(), as intJitBranchTest(), when it has something to do (bios hooks already known 0 here).
+		f.i32_const(0);
+		f.i32_load8_u(Addr(&EEJit::g_trace));
+		f.local_get(c);
+		f.i32_const(0);
+		f.i64_load(Addr(&cpuRegs.nextEventCycle));
+		f.i64_sub();
+		f.i64_const(0);
+		f.i64_ge_s();
+		f.i32_or();
+		f.if_unlikely();
+		{
+			f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
+			f.call_indirect(type_v_v, 0);
+			if (and_lookup)
+				f.return_call(kFnLookup);
+			else
+			{
+				f.i32_const(1);
+				f.return_();
+			}
+		}
 		f.end();
-		f.return_();
+		if (and_lookup)
+		{
+			// Fast path: cpuRegs.pc == target and cpuBlockCycles < 1<<20; directly look up and tail-call target.
+			auto ret0_if = [&] {
+				f.if_();
+				f.i32_const(0);
+				f.return_();
+				f.end();
+			};
+			f.local_get(target);
+			f.i32_const(3);
+			f.i32_and();
+			ret0_if();
+			f.local_get(target);
+			f.i32_const(12);
+			f.i32_shr_u();
+			f.i32_const(2);
+			f.i32_shl();
+			f.i32_load(Addr(&s_pages[0]));
+			f.local_tee(t);
+			f.i32_eqz();
+			ret0_if();
+			f.local_get(t);
+			f.local_get(target);
+			f.i32_const(0xffc);
+			f.i32_and();
+			f.i32_add();
+			f.i32_load(0);
+			f.local_tee(t);
+			f.i32_eqz();
+			ret0_if();
+			f.local_get(t);
+			f.return_call_indirect(type_v_i, 0);
+		}
+		else
+		{
+			f.i32_const(0);
+			f.return_();
+		}
 		f.end(); // slow
 		f.local_get(target);
 		f.i32_const(static_cast<s32>(FnIndex(&intJitBranchEnd)));
 		f.call_indirect(type_i_v, 0);
+		if (and_lookup)
+			f.return_call(kFnLookup);
+		else
+			f.i32_const(1);
 		return f;
 	}
 
@@ -5363,6 +5619,7 @@ namespace
 		const u32 t_v_v = m.type({}, {});
 		const u32 t_i_v = m.type({ValType::I32}, {});
 		const u32 t_v_i = m.type({}, {ValType::I32});
+		const u32 t_i_i = m.type({ValType::I32}, {ValType::I32});
 		m.import_memory("env", "mem", 0, 65536, true);
 		m.import_table("env", "table", 0);
 
@@ -5452,14 +5709,18 @@ namespace
 			r.tracked = bc->m_tracked;
 			out->regions.push_back(std::move(r));
 		}
-		// Block i is function kFnFirstBlock + i; the next one returns 0 (links to blocks outside the module).
+		// Fixed helpers at 0..3 (kFnBranchEnd, kFnBranchDue, kFnLookup, kFnBranchEndLookup), then blocks at kFnFirstBlock+i.
 		const u32 nblocks = static_cast<u32>(pcs.size());
-		m.add_function(t_i_v, EmitBranchEndFunction(t_v_v, t_i_v));
+		m.add_function(t_i_i, EmitBranchEndFunction(t_v_v, t_i_v, false, 0));
 		m.add_function(t_v_i, EmitBranchDueFunction());
+		m.add_function(t_v_i, EmitLookup(t_v_i));
+		m.add_function(t_i_i, EmitBranchEndFunction(t_v_v, t_i_v, true, t_v_i));
 		if (EEJit::g_stats)
 		{
 			m.name_function(kFnBranchEnd, "ee_branch_end");
 			m.name_function(kFnBranchDue, "ee_branch_due");
+			m.name_function(kFnLookup, "ee_lookup");
+			m.name_function(kFnBranchEndLookup, "ee_branch_end_lookup");
 		}
 		for (u32 i = 0; i < nblocks; i++)
 		{
@@ -5467,8 +5728,7 @@ namespace
 			for (const auto& [at, target] : blocks[i]->m_links)
 			{
 				const auto it = std::find(pcs.begin(), pcs.end(), target);
-				// kFnFirstBlock + nblocks (the lookup) when not found
-				fn.patch_func(at, kFnFirstBlock + static_cast<u32>(it - pcs.begin()));
+				fn.patch_func(at, it != pcs.end() ? (kFnFirstBlock + static_cast<u32>(it - pcs.begin())) : kFnLookup);
 			}
 			const u32 index = m.add_function(t_v_i, fn);
 			char name[16];
@@ -5480,9 +5740,6 @@ namespace
 				m.name_function(index, name);
 			}
 		}
-		const u32 lookup = m.add_function(t_v_i, EmitLookup(t_v_i));
-		if (EEJit::g_stats)
-			m.name_function(lookup, "ee_lookup");
 		for (const auto& bc : blocks)
 			out->cmp_descs.push_back(std::move(bc->m_cmp_desc));
 		blocks.clear();

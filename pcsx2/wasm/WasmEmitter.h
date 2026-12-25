@@ -250,6 +250,7 @@ namespace WasmJit
 		}
 		void call(u32 func) { op(0x10); m_body.uleb(func); }
 		void call_indirect(u32 type, u32 table = 0) { op(0x11); m_body.uleb(type); m_body.uleb(table); }
+		void return_call(u32 func) { op(0x12); m_body.uleb(func); }
 		// Tail call (return_call) whose function index is patched later with patch_func(): returns where it is.
 		size_t return_call_patchable()
 		{
@@ -334,7 +335,9 @@ namespace WasmJit
 		void f32_lt() { op(0x5d); }
 		void f32_le() { op(0x5f); }
 		void i32_trunc_f32_s() { op(0xa8); }
+		void i32_trunc_f32_u() { op(0xa9); }
 		void f32_convert_i32_s() { op(0xb2); }
+		void f32_convert_i32_u() { op(0xb3); }
 		void f32_abs() { op(0x8b); }
 		void f32_add() { op(0x92); }
 		void f32_sub() { op(0x93); }
