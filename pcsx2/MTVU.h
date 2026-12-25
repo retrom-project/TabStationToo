@@ -6,6 +6,9 @@
 #include "Vif.h"
 #include "Vif_Dma.h"
 #include "VUmicro.h"
+#ifdef ARCH_WASM
+#include "wasm/VU1JitHooks.h"
+#endif
 
 #include <thread>
 
@@ -30,6 +33,8 @@ class VU_Thread final {
 	alignas(__cachelinesize)
 #endif
 	int  m_write_pos; // temporary write pos (local to the EE thread)
+	int  m_committed_write_pos; // last m_write_pos published to m_ato_write_pos (EE thread only)
+	int  m_cached_read_pos; // cached m_ato_read_pos (EE thread only)
 	Threading::WorkSema semaEvent;
 	std::atomic_bool m_shutdown_flag{false};
 
@@ -79,13 +84,28 @@ public:
 	// Get MTVU to start processing its packets if it isn't already
 	void KickStart();
 
+	// Publishes any batched writes (VifUnpack/WriteCol/WriteRow) and wakes VU1.
+	__fi void FlushWrites()
+	{
+		if (m_write_pos != m_committed_write_pos)
+			FlushWritesSlow();
+	}
+
 	// Used for assertions...
 	bool IsDone();
 
 	// Waits till MTVU is done processing
 	void WaitVU();
 
-	void Get_MTVUChanges();
+	__fi void Get_MTVUChanges()
+	{
+#ifdef ARCH_WASM
+		if (VU1JitHooks::mtvu_sync) [[unlikely]]
+			WaitVU();
+#endif
+		if (mtvuInterrupts.load(std::memory_order_relaxed)) [[unlikely]]
+			Get_MTVUChangesSlow();
+	}
 
 	void ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst);
 
@@ -118,6 +138,8 @@ private:
 
 	void CommitWritePos();
 	void CommitReadPos();
+	void FlushWritesSlow();
+	void Get_MTVUChangesSlow();
 
 	u32 Read();
 	void Read(void* dest, u32 size);
