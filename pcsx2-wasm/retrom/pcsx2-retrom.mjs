@@ -26,6 +26,18 @@ const FD_PIXELS = 3;
 const FD_WORDS = 5;
 const MAX_FRAME_DIM = 8192;
 const MEMCARD_STATUS_BUSY = 1;
+export const DEFAULT_DISPLAY_ASPECT_RATIO = 4 / 3;
+
+export function computeSurfaceSize(viewportWidth, viewportHeight, dpr = 1, aspectRatio = DEFAULT_DISPLAY_ASPECT_RATIO) {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.max(1, Math.min(2, dpr)) : 1;
+  const safeAspect = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : DEFAULT_DISPLAY_ASPECT_RATIO;
+  const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 640;
+  const vh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 480;
+  const fittedHeight = (vw / vh) >= safeAspect ? vh : vw / safeAspect;
+  const height = Math.max(240, Math.min(1440, Math.round(fittedHeight * safeDpr)));
+  const width = Math.max(320, Math.min(1920, Math.round(height * safeAspect)));
+  return { width, height, dpr: safeDpr };
+}
 
 export async function createRetromPcsx2(options) {
   if (!options || options.content?.abi !== contentAbi || options.content.contractSha256 !== contractSha256 ||
@@ -70,6 +82,7 @@ export async function createRetromPcsx2(options) {
   let input = null;
   let framePort = null;
   let resizeObserver = null;
+  let onWindowResize = null;
   let rafId = 0;
   let frameDescPtr = 0;
   let last2dSeq = 0;
@@ -117,6 +130,10 @@ export async function createRetromPcsx2(options) {
     }
     resizeObserver?.disconnect();
     resizeObserver = null;
+    if (onWindowResize) {
+      win.removeEventListener('resize', onWindowResize);
+      onWindowResize = null;
+    }
     if (framePort) {
       framePort.onmessage = null;
       framePort.close();
@@ -424,22 +441,31 @@ export async function createRetromPcsx2(options) {
       }
     }
 
-    // Feed display canvas backing size to WebGPU surface.
+    // Feed 4:3 fitted backing size from the host container (not the canvas) to WebGPU so
+    // frame-surface layout and WebGPU surface sizing never form a resize feedback loop.
+    let lastSurfaceKey = '';
     const pushSurfaceSize = () => {
       if (stopped || !module?._pcsx2web_surface_size) {
         return;
       }
-      const dpr = Math.max(1, Math.min(2, win.devicePixelRatio || 1));
-      const rect = canvas.getBoundingClientRect();
-      const w = Math.max(320, Math.min(1920, Math.round((rect.width || 640) * dpr)));
-      const h = Math.max(240, Math.min(1440, Math.round((rect.height || 480) * dpr)));
-      module._pcsx2web_surface_size(w, h, dpr);
+      const rect = options.target.getBoundingClientRect?.() ?? { width: 0, height: 0 };
+      const vw = rect.width > 0 ? rect.width : (win.innerWidth || 640);
+      const vh = rect.height > 0 ? rect.height : (win.innerHeight || 480);
+      const { width, height, dpr } = computeSurfaceSize(vw, vh, win.devicePixelRatio || 1);
+      const key = `${width}x${height}@${dpr}`;
+      if (key === lastSurfaceKey) {
+        return;
+      }
+      lastSurfaceKey = key;
+      module._pcsx2web_surface_size(width, height, dpr);
     };
     pushSurfaceSize();
     if (typeof win.ResizeObserver === 'function') {
       resizeObserver = new win.ResizeObserver(() => pushSurfaceSize());
-      resizeObserver.observe(canvas);
+      resizeObserver.observe(options.target);
     }
+    onWindowResize = () => pushSurfaceSize();
+    win.addEventListener('resize', onWindowResize);
 
     rafId = win.requestAnimationFrame(draw2dLoop);
 
