@@ -292,6 +292,15 @@ namespace VU1Jit
 			}
 		}
 
+		// Entry pipe slots of a block that survive (< TIMING_MODEL_BASE) into at least one exit/edge or helper.
+		struct BlockPipeLive
+		{
+			u8 fmac = 0x0f;
+			u8 ialu = 0x0f;
+			bool fdiv = true;
+			bool efu = true;
+		};
+
 		// The VU registers a block's native code reads or writes (Emitter::VF and Emitter::VI): they live in locals
 		// while it runs (VF0 to VF31 and ACC as index 32, VI0 to VI15).
 		struct RegUse
@@ -303,6 +312,7 @@ namespace VU1Jit
 			u32 vi_written = 0;
 			bool helpers = false; // the module calls op bodies, which may write any register
 			std::vector<u8> block_helpers; // ... per block of the module
+			std::vector<BlockPipeLive> block_pipe_live; // per-block entry pipe slots needed in memory
 		};
 		static constexpr u32 ACC_INDEX = 32;
 
@@ -470,6 +480,7 @@ namespace VU1Jit
 				}
 				St32(A(m_vu ? g_chain_instrs : g_chain_instrs0), [&] { m_f.local_get(m_acc); });
 				St32(A(m_vu ? g_chain_edges : g_chain_edges0), [&] { m_f.local_get(m_edges); });
+				SyncBlockBase();
 				m_f.local_get(m_exit);
 				m_f.return_();
 			}
@@ -650,10 +661,16 @@ namespace VU1Jit
 
 			void Clamp(u32 v); // local v = vuDouble(v)
 			void ScalarDouble(); // vuDouble on the i32 bits on the stack
+			void SyncBlockBase()
+			{
+				m_f.i32_const(0);
+				m_f.local_get(m_base);
+				m_f.i64_store(A(m_vu ? g_block_base : g_block_base0));
+			}
 			void EmitLoopBack(u32 exit_id, u32 last_start);
 			void EmitLoopState(); // the loop exit's ApplyExit and NormalizeRings, for the pass that just ended
 			void EmitEdge(u32 exit_id, u32 next);
-			void EmitEdgeState(const BlockExit& x);
+			void EmitEdgeState(const BlockExit& x, const BlockPipeLive& live);
 			void RotateSnapshots(u32 readpos, u32 count);
 			void CountPass() // a block or a loop's pass completed without leaving generated code
 			{
@@ -750,6 +767,8 @@ namespace VU1Jit
 			{
 				std::memset(m_clean, 0, sizeof(m_clean));
 				std::memset(m_cc, 0, sizeof(m_cc));
+				m_pstat_zero = false;
+				std::memset(m_snap_stat_zero, 0, sizeof(m_snap_stat_zero));
 			}
 			void MakeClampedCopy(u32 r)
 			{
@@ -849,6 +868,7 @@ namespace VU1Jit
 					NeutralRaw();
 					m_f.local_set(l);
 				}
+				m_pstat_zero = false;
 				ResetSticky();
 			}
 			void StoreFlags()
@@ -908,6 +928,7 @@ namespace VU1Jit
 			{
 				if (m_vu)
 					KickCatchUp(delta); // op bodies see the kick as the interpreter leaves it
+				SyncBlockBase();
 				StoreRegs();
 				StoreFlags();
 				m_f.i32_const(static_cast<s32>(p.ins.upper));
@@ -931,6 +952,7 @@ namespace VU1Jit
 				}
 				if (m_vu)
 					KickCatchUp(delta); // op bodies see the kick as the interpreter leaves it
+				SyncBlockBase();
 				StoreRegs();
 				StoreFlags();
 				m_f.i32_const(static_cast<s32>(p.ins.lower));
@@ -996,6 +1018,8 @@ namespace VU1Jit
 			u8 m_clean[ACC_INDEX + 1] = {}; // dest-style lane bits (x = 8)
 			u32 m_cc[ACC_INDEX + 1] = {}; // local index + 1 of a clamped copy, 0 if none
 			u32 m_vi[16] = {};
+			bool m_pstat_zero = false; // compile-time proof that m_pstat == 0
+			bool m_snap_stat_zero[4] = {}; // compile-time proof that m_snap[slot][1] == 0
 			u32 m_splat = 0;
 			u32 m_mem;
 		};
@@ -1051,14 +1075,11 @@ namespace VU1Jit
 
 			RotateSnapshots(m.fmacreadpos, m.fmaccount);
 
-			// The next pass: its base, for the helpers and Run too.
+			// The next pass: its base, kept in a local and synced to memory only on exit/helper.
 			m_f.local_get(m_base);
 			m_f.i64_const(pass);
 			m_f.i64_add();
 			m_f.local_set(m_base);
-			m_f.i32_const(0);
-			m_f.local_get(m_base);
-			m_f.i64_store(A(m_vu ? g_block_base : g_block_base0));
 			m_f.i32_const(1);
 			m_f.local_set(m_looped);
 			CountPass();
@@ -1116,23 +1137,41 @@ namespace VU1Jit
 			EmitExit(exit_id);
 			m_f.end();
 
+			const BlockPipeLive live =
+				(next < m_use.block_pipe_live.size()) ? m_use.block_pipe_live[next] : BlockPipeLive{};
 			if (m_loop)
 			{
-				// The timing fields of the entries the previous pass left, as the exit would write them.
-				m_f.local_get(m_looped);
-				m_f.if_();
-				EmitLoopState();
-				m_f.end();
+				// EmitLoopState only needs to materialize previous-pass entries that EmitEdgeState will copy/read.
+				const PipeImage& m = x.pipes;
+				bool needs_loop_state = false;
+				for (u32 i = 0; i < m.fmaccount; i++)
+				{
+					if ((live.fmac & (1u << i)) && m.fmac[(m.fmacreadpos + i) & 3].sCycle < TIMING_MODEL_BASE)
+						needs_loop_state = true;
+				}
+				for (u32 i = 0; i < m.ialucount; i++)
+				{
+					if ((live.ialu & (1u << i)) && m.ialu[(m.ialureadpos + i) & 3].sCycle < TIMING_MODEL_BASE)
+						needs_loop_state = true;
+				}
+				if (live.fdiv && m.fdiv.enable && m.fdiv.sCycle < TIMING_MODEL_BASE)
+					needs_loop_state = true;
+				if (live.efu && m.efu.enable && m.efu.sCycle < TIMING_MODEL_BASE)
+					needs_loop_state = true;
+				if (needs_loop_state)
+				{
+					m_f.local_get(m_looped);
+					m_f.if_();
+					EmitLoopState();
+					m_f.end();
+				}
 			}
-			EmitEdgeState(x);
+			EmitEdgeState(x, live);
 
 			m_f.local_get(m_base);
 			m_f.i64_const(pass);
 			m_f.i64_add();
 			m_f.local_set(m_base);
-			m_f.i32_const(0);
-			m_f.local_get(m_base);
-			m_f.i64_store(A(m_vu ? g_block_base : g_block_base0));
 			CountPass();
 			if (next > m_k)
 				m_f.br(m_f.depth() - BlockLevel(next));
@@ -1144,13 +1183,11 @@ namespace VU1Jit
 			}
 		}
 
-		void Emitter::EmitEdgeState(const BlockExit& x)
+		void Emitter::EmitEdgeState(const BlockExit& x, const BlockPipeLive& live)
 		{
-			// ApplyExit then NormalizeRings for x, on the entries pending at x: the next block's entries, whose fields
-			// its exits leave to memory. Those pending since this block's entry (or its pass's) are in memory in their
-			// ring slot (NormalizeRings, an edge or EmitLoopState put them there) and move to their place in the ring
-			// order; those this block added get every field from the model. Earlier slots are written first, and
-			// every move goes to a lower slot, so no entry is overwritten before it moves.
+			// ApplyExit then NormalizeRings for x, on the entries pending at x that the target block can actually
+			// expose to memory (an exit/edge with sCycle < TIMING_MODEL_BASE or a helper call). Entries that the
+			// target block always flushes internally only live in the snapshot locals rotated below.
 			const PipeImage& m = x.pipes;
 			const auto st64 = [&](u32 addr, u64 model_time) { // base + (model_time - TIMING_MODEL_BASE)
 				m_f.i32_const(0);
@@ -1161,6 +1198,8 @@ namespace VU1Jit
 			};
 			for (u32 i = 0; i < m.fmaccount; i++)
 			{
+				if (!(live.fmac & (1u << i)))
+					continue;
 				const u32 s = (m.fmacreadpos + i) & 3;
 				const fmacPipe& p = m.fmac[s];
 				const fmacPipe& q = R.fmac[i];
@@ -1184,6 +1223,8 @@ namespace VU1Jit
 			}
 			for (u32 i = 0; i < m.ialucount; i++)
 			{
+				if (!(live.ialu & (1u << i)))
+					continue;
 				const u32 s = (m.ialureadpos + i) & 3;
 				const ialuPipe& p = m.ialu[s];
 				if (p.sCycle < TIMING_MODEL_BASE)
@@ -1205,12 +1246,12 @@ namespace VU1Jit
 				st64(A(R.ialu[i].sCycle), p.sCycle);
 				St32c(A(R.ialu[i].Cycle), p.Cycle);
 			}
-			if (m.fdiv.enable && m.fdiv.sCycle >= TIMING_MODEL_BASE)
+			if (live.fdiv && m.fdiv.enable && m.fdiv.sCycle >= TIMING_MODEL_BASE)
 			{
 				st64(A(R.fdiv.sCycle), m.fdiv.sCycle);
 				St32c(A(R.fdiv.Cycle), m.fdiv.Cycle);
 			}
-			if (m.efu.enable)
+			if (live.efu && m.efu.enable)
 			{
 				if (m.efu.sCycle >= TIMING_MODEL_BASE)
 				{
@@ -1298,29 +1339,25 @@ namespace VU1Jit
 		{
 			// vuDouble (VUops.cpp:443-459) with the overflow clamp on, and VU_MAC_UPDATE's result (VUflags.cpp:15-46):
 			// exponent 0 gives the signed zero, exponent 255 the signed maximum.
-			const u32 e = m_v[6], sgn = m_v[7];
+			// With a = v & 0x7fffffff (bit 31 == 0), signed min/compare matches unsigned:
+			//   min_s(a, 0x7f7fffff) clamps exp==255 to 0x7f7fffff,
+			//   gt_s(a, 0x007fffff) clears exp==0 subnormals to 0,
+			//   | (v & SIGN) restores the sign bit.
+			const u32 a = m_v[6];
 			m_f.local_get(v);
-			Splat(EXP);
+			Splat(0x7fffffffu);
 			Simd(Simd::V128And);
-			m_f.local_set(e);
+			m_f.local_tee(a);
+			Splat(0x7f7fffffu);
+			Simd(Simd::I32x4MinS);
+			m_f.local_get(a);
+			Splat(0x007fffffu);
+			Simd(Simd::I32x4GtS);
+			Simd(Simd::V128And);
 			m_f.local_get(v);
 			Splat(SIGN);
 			Simd(Simd::V128And);
-			m_f.local_tee(sgn);
-			Splat(0x7f7fffffu);
 			Simd(Simd::V128Or);
-			m_f.local_get(v);
-			m_f.local_get(e);
-			Splat(EXP);
-			Simd(Simd::I32x4Eq);
-			Simd(Simd::V128Bitselect); // exponent 255 ? sign | max : v
-			m_f.local_set(v);
-			m_f.local_get(sgn);
-			m_f.local_get(v);
-			m_f.local_get(e);
-			Splat(0);
-			Simd(Simd::I32x4Eq);
-			Simd(Simd::V128Bitselect); // exponent 0 ? sign : ...
 			m_f.local_set(v);
 		}
 
@@ -1342,6 +1379,7 @@ namespace VU1Jit
 			m_f.local_set(m_pmac);
 			m_f.i32_const(0);
 			m_f.local_set(m_pstat);
+			m_pstat_zero = true;
 		}
 
 		void Emitter::FlagBytes(u32 r)
@@ -1414,10 +1452,10 @@ namespace VU1Jit
 			m_f.i32_const(0xF);
 			m_f.i32_and();
 			m_f.i32_or();
-			// zero: an exponent 0 in some lane
+			// zero: an exponent 0 in some lane (|x| < 0x800000)
 			m_f.local_get(m_amin);
-			Splat(0);
-			Simd(Simd::I32x4Eq);
+			Splat(0x00800000u);
+			Simd(Simd::I32x4LtS);
 			Simd(Simd::V128AnyTrue);
 			// sign
 			m_f.local_get(m_aor);
@@ -1435,10 +1473,10 @@ namespace VU1Jit
 			m_f.i32_const(2);
 			m_f.i32_shl();
 			m_f.i32_or();
-			// overflow: an exponent 255
+			// overflow: an exponent 255 (|x| >= 0x7f800000)
 			m_f.local_get(m_amax);
 			Splat(EXP);
-			Simd(Simd::I32x4Eq);
+			Simd(Simd::I32x4GeS);
 			Simd(Simd::V128AnyTrue);
 			m_f.i32_const(3);
 			m_f.i32_shl();
@@ -1482,43 +1520,47 @@ namespace VU1Jit
 			}
 			else
 			{
-				// (status & 0xFF0) | low4 | low4 << 6: the entry's flags go into the sticky accumulators.
+				// (status & 0xFF0) | low4 | low4 << 6: compute |r| once and reuse for zero, overflow, and underflow.
 				m_f.local_get(r);
-				Splat(EXP);
+				Splat(0x7fffffffu);
 				Simd(Simd::V128And);
 				m_f.local_tee(m_v[4]);
 				m_f.local_get(m_amin);
-				Simd(Simd::I32x4MinU);
+				Simd(Simd::I32x4MinS);
 				m_f.local_set(m_amin);
 				m_f.local_get(m_v[4]);
 				m_f.local_get(m_amax);
-				Simd(Simd::I32x4MaxU);
+				Simd(Simd::I32x4MaxS);
 				m_f.local_set(m_amax);
 				m_f.local_get(r);
 				m_f.local_get(m_aor);
 				Simd(Simd::V128Or);
 				m_f.local_set(m_aor);
-				m_f.local_get(r);
-				Splat(0x7fffffffu);
-				Simd(Simd::V128And);
+				m_f.local_get(m_v[4]);
 				Splat(1);
 				Simd(Simd::I32x4Sub);
 				m_f.local_get(m_aun);
 				Simd(Simd::I32x4MinU);
 				m_f.local_set(m_aun);
-				m_f.local_get(e[1]);
-				m_f.i32_const(0xF);
-				m_f.i32_and();
-				m_f.local_get(m_axs);
-				m_f.i32_or();
-				m_f.local_set(m_axs);
+				if (!m_snap_stat_zero[slot])
+				{
+					m_f.local_get(e[1]);
+					m_f.i32_const(0xF);
+					m_f.i32_and();
+					m_f.local_get(m_axs);
+					m_f.i32_or();
+					m_f.local_set(m_axs);
+				}
 			}
 			// The last entry written back: VI[MAC] and the low 4 bits of VI[STATUS].
 			m_f.local_get(r);
 			m_f.local_set(m_lr);
 			m_f.local_get(e[0]);
 			m_f.local_set(m_vmac);
-			m_f.local_get(e[1]);
+			if (m_snap_stat_zero[slot])
+				m_f.i32_const(0);
+			else
+				m_f.local_get(e[1]);
 			m_f.local_set(m_lxstat);
 		}
 
@@ -1576,6 +1618,7 @@ namespace VU1Jit
 				return;
 			m_f.local_get(m_kick);
 			m_f.if_unlikely();
+			SyncBlockBase();
 			m_f.i32_const(static_cast<s32>(delta));
 			m_f.call(m_h_kick);
 			LoadKick(); // the kick may have ended
@@ -1907,6 +1950,7 @@ namespace VU1Jit
 						m_f.i32_or();
 					}
 					m_f.local_set(m_pstat);
+					m_pstat_zero = false;
 					if (!sub || fd != 0) // fd 0 writes RDzero, which nothing reads
 					{
 						Clamp(r);
@@ -2307,6 +2351,7 @@ namespace VU1Jit
 					}
 					m_f.local_get(st);
 					m_f.local_set(m_pstat);
+					m_pstat_zero = false;
 					m_out->native_ops++;
 					return true;
 				}
@@ -2485,6 +2530,7 @@ namespace VU1Jit
 					m_f.i32_and();
 					m_f.i32_or();
 					m_f.local_set(m_pstat);
+					m_pstat_zero = false;
 					m_out->native_ops++;
 					return true;
 				}
@@ -2542,8 +2588,7 @@ namespace VU1Jit
 					St32c(A(R.xgkicksizeremaining), 0);
 					St32c(A(R.xgkickendpacket), 0);
 					m_f.i32_const(0);
-					m_f.i32_const(0);
-					m_f.i64_load(A(g_block_base));
+					m_f.local_get(m_base);
 					m_f.i64_const(delta);
 					m_f.i64_add();
 					m_f.i64_store(A(R.xgkicklastcycle));
@@ -2801,6 +2846,7 @@ namespace VU1Jit
 				}
 				m_f.local_get(m_pr);
 				m_f.local_set(m_snapr[p.pre.fmacwritepos]);
+				m_snap_stat_zero[p.pre.fmacwritepos] = m_pstat_zero;
 			}
 			if (info.fdiv_added)
 			{
@@ -3489,6 +3535,35 @@ namespace VU1Jit
 			Emitter first(&scratch, vu, nullptr);
 			emit(first);
 			use = first.Use();
+		}
+		use.block_pipe_live.assign(nb, {0, 0, false, false});
+		for (const BlockExit& x : scratch.exits)
+		{
+			if (x.block >= nb)
+				continue;
+			BlockPipeLive& live = use.block_pipe_live[x.block];
+			const PipeImage& m = x.pipes;
+			for (u32 i = 0; i < m.fmaccount; i++)
+			{
+				const u32 s = (m.fmacreadpos + i) & 3;
+				if (m.fmac[s].sCycle < TIMING_MODEL_BASE)
+					live.fmac |= static_cast<u8>(1u << s);
+			}
+			for (u32 i = 0; i < m.ialucount; i++)
+			{
+				const u32 s = (m.ialureadpos + i) & 3;
+				if (m.ialu[s].sCycle < TIMING_MODEL_BASE)
+					live.ialu |= static_cast<u8>(1u << s);
+			}
+			if (m.fdiv.enable && m.fdiv.sCycle < TIMING_MODEL_BASE)
+				live.fdiv = true;
+			if (m.efu.enable && m.efu.sCycle < TIMING_MODEL_BASE)
+				live.efu = true;
+		}
+		for (u32 k = 0; k < nb; k++)
+		{
+			if (k < use.block_helpers.size() && use.block_helpers[k])
+				use.block_pipe_live[k] = {0x0f, 0x0f, true, true};
 		}
 		scratch.native_ops = 0;
 		scratch.helper_ops = 0;
