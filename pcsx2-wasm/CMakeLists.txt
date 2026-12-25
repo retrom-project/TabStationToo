@@ -121,6 +121,12 @@ list(JOIN PCSX2_WASM_EXPORTS "," PCSX2_WASM_EXPORTS)
 set_property(TARGET pcsx2-wasm APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/jspi-fallback.js"
 	"${CMAKE_SOURCE_DIR}/pcsx2/wasm/WasmJitRuntime.js")
 
+option(PCSX2_WASM_PROFILING_FUNCS "Keep function names in pcsx2-wasm.wasm for readable stack traces" OFF)
+set(PCSX2_WASM_PROFILE_LINK_OPTIONS)
+if(PCSX2_WASM_PROFILING_FUNCS OR NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+	list(APPEND PCSX2_WASM_PROFILE_LINK_OPTIONS "--profiling-funcs")
+endif()
+
 # main() runs on a worker (PROXY_TO_PTHREAD) so the page's thread never blocks; the pool
 # covers the CPU, GS and software renderer threads without waiting on the page to spawn
 # workers (up to 6 rasterizer threads, Main.cpp). Emscripten's 64 KB default stacks are far too small for PCSX2.
@@ -140,8 +146,7 @@ target_link_options(pcsx2-wasm PRIVATE
 	# without JSPI, which then use the 2D path.
 	"-sJSPI"
 	"--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/jspi-fallback.js"
-	# Keep function names so traps give readable stacks.
-	"--profiling-funcs"
+	${PCSX2_WASM_PROFILE_LINK_OPTIONS}
 	${PCSX2_WASM_PRELOAD_OPTIONS}
 )
 

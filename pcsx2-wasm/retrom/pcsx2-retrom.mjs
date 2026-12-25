@@ -10,6 +10,7 @@ import {
   restoreCheckpointFiles,
 } from './checkpoint.mjs';
 import { bindInput } from './input.mjs';
+import { createWarmupCache } from './warmup-cache.mjs';
 
 export const RETROM_PCSX2_ABI = 'pcsx2-host-v1';
 export { contentAbi, contractSha256 };
@@ -115,6 +116,7 @@ export async function createRetromPcsx2(options) {
   let module = null;
   let scriptEl = null;
   let discBridge = null;
+  let warmupCache = null;
   let input = null;
   let framePort = null;
   let resizeObserver = null;
@@ -185,6 +187,11 @@ export async function createRetromPcsx2(options) {
     try {
       module?._pcsx2web_stop?.();
     } catch { /* Best-effort stop signal. */ }
+    if (warmupCache) {
+      const cache = warmupCache;
+      warmupCache = null;
+      await cache.dispose(300);
+    }
     discBridge?.close();
     discBridge = null;
     if (module?._pcsx2web_state) {
@@ -532,6 +539,17 @@ export async function createRetromPcsx2(options) {
     watchDpr();
 
     rafId = win.requestAnimationFrame(draw2dLoop);
+
+    warmupCache = createWarmupCache({
+      win,
+      discSha256: options.disc.sha256,
+      module,
+      getMemoryBuffer,
+    });
+    await warmupCache.start();
+    if (stopped || options.signal?.aborted) {
+      throw Error('PCSX2_RUNTIME_EXITED');
+    }
 
     const bootRc = module.ccall('pcsx2web_boot_disc', 'number', ['string', 'string', 'number'], [biosFileName, discPath, 0]);
     if (bootRc !== 0) {

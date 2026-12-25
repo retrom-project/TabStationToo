@@ -85,6 +85,7 @@ if(EMSCRIPTEN)
 	message(STATUS "Building for WebAssembly.")
 	set(ARCH_WASM TRUE)
 	add_compile_options("-msimd128" "-msse4.1" "-sSUPPORT_LONGJMP=wasm")
+	add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>")
 	add_link_options("-sSUPPORT_LONGJMP=wasm")
 	# The core has ~210 MB of static data (fixed ring buffers etc.) before any allocation.
 	# 2 GB is a conservative ceiling: wasm32 allows 4 GB, but many devices refuse that much.
@@ -293,7 +294,7 @@ endif()
 
 set(PCSX2_WARNINGS ${DEFAULT_WARNINGS})
 
-if(POSITION_INDEPENDENT_CODE)
+if(POSITION_INDEPENDENT_CODE AND NOT EMSCRIPTEN)
 	# Make sure position-independent code is enabled properly.
 	# Without this check, on some platforms (e.g. Fedora 43) the right flags
 	# won't be passed to the linker, resulting in a broken build when link time
