@@ -3157,10 +3157,256 @@ namespace
 			f.local_set(v);
 		}
 
+		static constexpr u32 kVfAcc = 32;
+		u32 VfAddr(u32 r) { return r < 32 ? Addr(&VU0.VF[r]) : Addr(&VU0.ACC); }
+		u32 VfLocal(u32 r)
+		{
+			if (!(m_vf_loc_ok & (1ull << r)))
+			{
+				m_vf_loc[r] = m_fn.local(ValType::V128);
+				m_vf_loc_ok |= (1ull << r);
+			}
+			return m_vf_loc[r];
+		}
+		u32 C2ClampedLoc(int i)
+		{
+			if (!m_c2_clamped_ok[i])
+			{
+				m_c2_clamped_loc[i] = m_fn.local(ValType::V128);
+				m_c2_clamped_ok[i] = true;
+			}
+			return m_c2_clamped_loc[i];
+		}
+		u32 C2FlagLoc(int i)
+		{
+			if (!m_c2_flag_ok[i])
+			{
+				m_c2_flag_loc[i] = m_fn.local(ValType::V128);
+				m_c2_flag_ok[i] = true;
+			}
+			return m_c2_flag_loc[i];
+		}
+
+		struct Cop2Cache
+		{
+			u64 loaded = 0; // bit 0..31 = VU0.VF[r], bit 32 = VU0.ACC
+			u64 dirty = 0;
+			u64 clean = 0; // already vuDouble-clamped
+			struct ClampedSlot
+			{
+				int reg = -1;
+				u32 loc = 0;
+			} clamped[4];
+			u32 clamped_next = 0;
+			bool code_pending = false;
+			u32 pending_code = 0;
+			bool flags_pending = false;
+			bool sticky_active = false;
+		};
+
+		void C2InvalidateClamped(Cop2Cache& c2, u32 r)
+		{
+			for (auto& s : c2.clamped)
+			{
+				if (s.reg == static_cast<int>(r))
+					s.reg = -1;
+			}
+		}
+		void C2EnsureVf(Cop2Cache& c2, u32 r)
+		{
+			const u64 bit = 1ull << r;
+			if (!(c2.loaded & bit))
+			{
+				LdV(VfAddr(r));
+				m_fn.local_set(VfLocal(r));
+				c2.loaded |= bit;
+				c2.clean &= ~bit;
+			}
+		}
+		void C2PushVf(Cop2Cache& c2, u32 r)
+		{
+			C2EnsureVf(c2, r);
+			m_fn.local_get(VfLocal(r));
+		}
+		void C2PushVfLane32(Cop2Cache& c2, u32 r, u32 lane)
+		{
+			if (c2.loaded & (1ull << r))
+			{
+				m_fn.local_get(VfLocal(r));
+				m_fn.simd_lane(WasmJit::Simd::I32x4ExtractLane, static_cast<u8>(lane));
+			}
+			else
+				Ld32(Addr(&VU0.VF[r].UL[lane]));
+		}
+		void C2PushBroadcast32(u32 src_loc, u32 lane)
+		{
+			u8 l[16];
+			for (int i = 0; i < 16; i++)
+				l[i] = static_cast<u8>(lane * 4 + (i & 3));
+			m_fn.local_get(src_loc);
+			m_fn.local_get(src_loc);
+			m_fn.shuffle(l);
+		}
+		// Returns a v128 local holding vuDouble(VF[r]/ACC) without mutating the raw VfLocal(r).
+		u32 C2GetClampedLocal(Cop2Cache& c2, u32 r)
+		{
+			C2EnsureVf(c2, r);
+			if (c2.clean & (1ull << r))
+				return VfLocal(r);
+			for (const auto& s : c2.clamped)
+			{
+				if (s.reg == static_cast<int>(r))
+					return s.loc;
+			}
+			const u32 idx = c2.clamped_next++ & 3;
+			const u32 loc = C2ClampedLoc(static_cast<int>(idx));
+			m_fn.local_get(VfLocal(r));
+			m_fn.local_set(loc);
+			Clamp(loc);
+			c2.clamped[idx] = {static_cast<int>(r), loc};
+			return loc;
+		}
+		void C2StoreVf(Cop2Cache& c2, u32 r, u32 src_loc, u32 dest, bool src_clean)
+		{
+			if ((dest & 0xf) == 0)
+				return;
+			C2InvalidateClamped(c2, r);
+			const u64 bit = 1ull << r;
+			if ((dest & 0xf) == 0xf)
+			{
+				m_fn.local_get(src_loc);
+				m_fn.local_set(VfLocal(r));
+				c2.loaded |= bit;
+				c2.dirty |= bit;
+				if (src_clean)
+					c2.clean |= bit;
+				else
+					c2.clean &= ~bit;
+			}
+			else
+			{
+				C2EnsureVf(c2, r);
+				m_fn.local_get(src_loc);
+				m_fn.local_get(VfLocal(r));
+				DestConst(dest);
+				SimdOp(WasmJit::Simd::V128Bitselect);
+				m_fn.local_set(VfLocal(r));
+				c2.dirty |= bit;
+				if (!src_clean)
+					c2.clean &= ~bit;
+			}
+		}
+		void C2NoteCode(Cop2Cache* c2, u32 code)
+		{
+			if (c2)
+			{
+				c2->code_pending = true;
+				c2->pending_code = code;
+			}
+			else
+				StoreVU0Code(code);
+		}
+		void C2RecordFmacFlags(Cop2Cache& c2, u32 r_loc, u32 dest)
+		{
+			using S = WasmJit::Simd;
+			Function& f = m_fn;
+			const u32 lr = C2FlagLoc(0), amin = C2FlagLoc(1), amax = C2FlagLoc(2), aor = C2FlagLoc(3), aun = C2FlagLoc(4);
+			if (c2.flags_pending)
+			{
+				// Fold previous FMAC raw result into sticky status accumulators (Z, S, U, O).
+				f.local_get(lr);
+				Splat(0x7fffffffu);
+				SimdOp(S::V128And);
+				f.local_tee(VLocal(6));
+				if (!c2.sticky_active)
+				{
+					f.local_set(amin);
+					f.local_get(VLocal(6));
+					f.local_set(amax);
+					f.local_get(lr);
+					f.local_set(aor);
+					f.local_get(VLocal(6));
+					Splat(1);
+					SimdOp(S::I32x4Sub);
+					f.local_set(aun);
+					c2.sticky_active = true;
+				}
+				else
+				{
+					f.local_get(amin);
+					SimdOp(S::I32x4MinS);
+					f.local_set(amin);
+					f.local_get(VLocal(6));
+					f.local_get(amax);
+					SimdOp(S::I32x4MaxS);
+					f.local_set(amax);
+					f.local_get(lr);
+					f.local_get(aor);
+					SimdOp(S::V128Or);
+					f.local_set(aor);
+					f.local_get(VLocal(6));
+					Splat(1);
+					SimdOp(S::I32x4Sub);
+					f.local_get(aun);
+					SimdOp(S::I32x4MinU);
+					f.local_set(aun);
+				}
+			}
+			f.local_get(r_loc);
+			if ((dest & 0xf) != 0xf)
+			{
+				Splat(0x3f800000u); // +1.0f sets no Z/S/U/O flag
+				DestConst(dest);
+				SimdOp(S::V128Bitselect);
+			}
+			f.local_set(lr);
+			c2.flags_pending = true;
+		}
+		void C2FlushFlags(Cop2Cache& c2, bool keep_state = false)
+		{
+			if (!c2.flags_pending)
+				return;
+			Flags(C2FlagLoc(0), 0xf, /*keep_w=*/false, /*fold_sticky=*/c2.sticky_active);
+			if (!keep_state)
+			{
+				c2.flags_pending = false;
+				c2.sticky_active = false;
+			}
+		}
+		void C2FlushCode(Cop2Cache& c2, bool keep_state = false)
+		{
+			if (!c2.code_pending)
+				return;
+			StoreVU0Code(c2.pending_code);
+			if (!keep_state)
+				c2.code_pending = false;
+		}
+		void C2FlushVfAll(Cop2Cache& c2, bool keep_state = false)
+		{
+			u64 d = c2.dirty;
+			while (d)
+			{
+				const u32 r = static_cast<u32>(__builtin_ctzll(d));
+				d &= d - 1;
+				m_fn.i32_const(0);
+				m_fn.local_get(VfLocal(r));
+				m_fn.v128_store(VfAddr(r));
+			}
+			if (!keep_state)
+				c2.dirty = 0;
+		}
+		void C2FlushAll(Cop2Cache& c2, bool keep_state = false)
+		{
+			C2FlushVfAll(c2, keep_state);
+			C2FlushFlags(c2, keep_state);
+			C2FlushCode(c2, keep_state);
+		}
+
 		// VU0.macflag and VU0.statusflag from the raw result in local r (VU_MAC_UPDATE, VU_MACx_CLEAR,
 		// VU_STAT_UPDATE), then SYNCMSFLAGS(). When keep_w is true (VOPMULA/VOPMSUB), the W bits of
 		// VU0.macflag are preserved and statusflag is computed from all four nibbles of the updated macflag.
-		void Flags(u32 r, u32 dest, bool keep_w = false)
+		// When fold_sticky is true, also folds sticky Z/S/U/O from C2FlagLoc(1..4) into VI[STATUS] sticky bits.
+		void Flags(u32 r, u32 dest, bool keep_w = false, bool fold_sticky = false)
 		{
 			using S = WasmJit::Simd;
 			Function& f = m_fn;
@@ -3271,6 +3517,35 @@ namespace
 			f.local_get(m_t);
 			f.i32_or();
 			f.local_get(m_t);
+			if (fold_sticky)
+			{
+				f.local_get(C2FlagLoc(1));
+				Splat(0x00800000u);
+				SimdOp(S::I32x4LtS);
+				SimdOp(S::V128AnyTrue);
+				f.i32_or();
+				f.local_get(C2FlagLoc(3));
+				SimdOp(S::I32x4Bitmask);
+				f.i32_const(0);
+				f.i32_ne();
+				f.i32_const(1);
+				f.i32_shl();
+				f.i32_or();
+				f.local_get(C2FlagLoc(4));
+				Splat(0x007fffffu);
+				SimdOp(S::I32x4LtU);
+				SimdOp(S::V128AnyTrue);
+				f.i32_const(2);
+				f.i32_shl();
+				f.i32_or();
+				f.local_get(C2FlagLoc(2));
+				Splat(EXP);
+				SimdOp(S::I32x4GeS);
+				SimdOp(S::V128AnyTrue);
+				f.i32_const(3);
+				f.i32_shl();
+				f.i32_or();
+			}
 			f.i32_const(6);
 			f.i32_shl();
 			f.i32_or();
@@ -3443,7 +3718,7 @@ namespace
 			return o;
 		}
 
-		void EmitCop2Body(u32 code, const Cop2Op& o)
+		void EmitCop2Body(u32 code, const Cop2Op& o, Cop2Cache* c2 = nullptr)
 		{
 			using S = WasmJit::Simd;
 			Function& f = m_fn;
@@ -3455,7 +3730,10 @@ namespace
 					if (rt != 0)
 					{
 						f.i32_const(0);
-						LdV(Addr(&VU0.VF[fs]));
+						if (c2)
+							C2PushVf(*c2, fs);
+						else
+							LdV(Addr(&VU0.VF[fs]));
 						f.v128_store(GPR(rt));
 						Invalidate(rt); // all 128 bits written
 					}
@@ -3463,15 +3741,29 @@ namespace
 				case C2::QMTC2:
 					if (fs != 0)
 					{
-						EEJIT_CHECK(!m_regs.IsDirty(rt)); // EmitCop2() wrote it back
-						f.i32_const(0);
-						LdV(GPR(rt));
-						f.v128_store(Addr(&VU0.VF[fs]));
+						if (c2)
+							Writeback(rt);
+						else
+							EEJIT_CHECK(!m_regs.IsDirty(rt)); // EmitCop2() wrote it back
+						if (c2)
+						{
+							LdV(GPR(rt));
+							f.local_set(VLocal(1));
+							C2StoreVf(*c2, fs, VLocal(1), 0xf, /*src_clean=*/false);
+						}
+						else
+						{
+							f.i32_const(0);
+							LdV(GPR(rt));
+							f.v128_store(Addr(&VU0.VF[fs]));
+						}
 					}
 					return;
 				case C2::CFC2:
 					if (rt == 0)
 						return;
+					if (c2 && (fs == REG_MAC_FLAG || fs == REG_STATUS_FLAG))
+						C2FlushFlags(*c2);
 					if (fs == REG_R)
 					{
 						// UL[0] only
@@ -3497,6 +3789,10 @@ namespace
 					{
 						case 0: case REG_MAC_FLAG: case REG_TPC: case REG_VPU_STAT:
 							return; // read-only
+						case REG_STATUS_FLAG:
+							if (c2)
+								C2FlushFlags(*c2);
+							break;
 						case REG_CLIP_FLAG:
 							f.i32_const(0);
 							LoadGPR32(rt);
@@ -3511,26 +3807,32 @@ namespace
 					return;
 				case C2::NOP:
 				case C2::WaitQ:
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					return;
 				case C2::Mfir:
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					if (ft == 0)
 						return;
 					f.i32_const(0);
 					f.i32_load16_s(Addr(&VU0.VI[fs & 15].US[0]));
 					SimdOp(S::I32x4Splat);
 					f.local_set(VLocal(1));
-					StoreMerged(Addr(&VU0.VF[ft]), VLocal(1), dest);
+					if (c2)
+						C2StoreVf(*c2, ft, VLocal(1), dest, /*src_clean=*/false);
+					else
+						StoreMerged(Addr(&VU0.VF[ft]), VLocal(1), dest);
 					return;
 				case C2::RInit:
 				case C2::RXor:
 				{
 					// _vuRINIT / _vuRXOR (VUops.cpp:1477-1508)
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					const u32 fsf = (code >> 21) & 3;
 					f.i32_const(0);
-					Ld32(Addr(&VU0.VF[fs].UL[fsf]));
+					if (c2)
+						C2PushVfLane32(*c2, fs, fsf);
+					else
+						Ld32(Addr(&VU0.VF[fs].UL[fsf]));
 					if (o.type == C2::RXor)
 					{
 						Ld32(Addr(&VU0.VI[REG_R].UL));
@@ -3547,7 +3849,7 @@ namespace
 				case C2::RNext:
 				{
 					// _vuRGET / _vuRNEXT (VUops.cpp:1467-1503)
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					if (ft == 0)
 						return;
 					if (o.type == C2::RNext)
@@ -3583,7 +3885,10 @@ namespace
 					}
 					SimdOp(S::I32x4Splat);
 					f.local_set(VLocal(1));
-					StoreMerged(Addr(&VU0.VF[ft]), VLocal(1), dest);
+					if (c2)
+						C2StoreVf(*c2, ft, VLocal(1), dest, /*src_clean=*/true);
+					else
+						StoreMerged(Addr(&VU0.VF[ft]), VLocal(1), dest);
 					return;
 				}
 				case C2::VuMem:
@@ -3694,15 +3999,25 @@ namespace
 				}
 				case C2::MaxMin:
 				{
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					if (fd == 0)
 						return;
 					const bool max = o.sub != 0;
 					const u32 a = VLocal(0), b = VLocal(1), r = VLocal(3);
-					LdV(Addr(&VU0.VF[fs]));
+					if (c2)
+						C2PushVf(*c2, fs);
+					else
+						LdV(Addr(&VU0.VF[fs]));
 					f.local_set(a);
 					if (o.bc < 0)
-						LdV(Addr(&VU0.VF[ft]));
+					{
+						if (c2)
+							C2PushVf(*c2, ft);
+						else
+							LdV(Addr(&VU0.VF[ft]));
+					}
+					else if (c2 && o.bc < 4 && (c2->loaded & (1ull << ft)))
+						C2PushBroadcast32(VfLocal(ft), static_cast<u32>(o.bc));
 					else
 					{
 						f.i32_const(0);
@@ -3723,36 +4038,58 @@ namespace
 					SimdOp(S::I32x4ShrS);
 					SimdOp(S::V128Bitselect);
 					f.local_set(r);
-					StoreMerged(Addr(&VU0.VF[fd]), r, dest);
+					if (c2)
+						C2StoreVf(*c2, fd, r, dest, /*src_clean=*/false);
+					else
+						StoreMerged(Addr(&VU0.VF[fd]), r, dest);
 					return;
 				}
 				case C2::Opmul:
 				{
 					// VOPMULA (o.acc) / VOPMSUB (!o.acc) (VUops.cpp:949-990)
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
+					if (c2)
+						C2FlushFlags(*c2); // preserves W bits of VU0.macflag
 					const bool sub = !o.acc;
-					const u32 a = VLocal(0), b = VLocal(1), c = VLocal(2), r = VLocal(3);
+					const u32 r = VLocal(3);
 					static constexpr u8 yzx[16] = {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15};
 					static constexpr u8 zxy[16] = {8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15};
-					LdV(Addr(&VU0.VF[fs]));
-					f.local_set(a);
-					Clamp(a);
-					LdV(Addr(&VU0.VF[ft]));
-					f.local_set(b);
-					Clamp(b);
-					if (sub)
+					if (c2)
 					{
-						LdV(Addr(&VU0.ACC));
-						f.local_set(c);
-						Clamp(c);
-						f.local_get(c);
+						if (sub)
+							f.local_get(C2GetClampedLocal(*c2, kVfAcc));
+						const u32 a = C2GetClampedLocal(*c2, fs);
+						f.local_get(a);
+						f.local_get(a);
+						f.shuffle(yzx);
+						const u32 b = C2GetClampedLocal(*c2, ft);
+						f.local_get(b);
+						f.local_get(b);
+						f.shuffle(zxy);
 					}
-					f.local_get(a);
-					f.local_get(a);
-					f.shuffle(yzx);
-					f.local_get(b);
-					f.local_get(b);
-					f.shuffle(zxy);
+					else
+					{
+						const u32 a = VLocal(0), b = VLocal(1), c = VLocal(2);
+						LdV(Addr(&VU0.VF[fs]));
+						f.local_set(a);
+						Clamp(a);
+						LdV(Addr(&VU0.VF[ft]));
+						f.local_set(b);
+						Clamp(b);
+						if (sub)
+						{
+							LdV(Addr(&VU0.ACC));
+							f.local_set(c);
+							Clamp(c);
+							f.local_get(c);
+						}
+						f.local_get(a);
+						f.local_get(a);
+						f.shuffle(yzx);
+						f.local_get(b);
+						f.local_get(b);
+						f.shuffle(zxy);
+					}
 					SimdOp(S::F32x4Mul);
 					if (sub)
 						SimdOp(S::F32x4Sub);
@@ -3761,16 +4098,22 @@ namespace
 					if (!sub || fd != 0)
 					{
 						Clamp(r);
-						StoreMerged(sub ? Addr(&VU0.VF[fd]) : Addr(&VU0.ACC), r, 0xE);
+						if (c2)
+							C2StoreVf(*c2, sub ? fd : kVfAcc, r, 0xE, /*src_clean=*/true);
+						else
+							StoreMerged(sub ? Addr(&VU0.VF[fd]) : Addr(&VU0.ACC), r, 0xE);
 					}
 					return;
 				}
 				case C2::Clip:
 				{
 					// VCLIPw (VUops.cpp:1054-1070) + SYNCCLIPFLAG()
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					const u32 w = ILocal(0), pm = ILocal(1), nm = ILocal(2), fsv = VLocal(0);
-					Ld32(Addr(&VU0.VF[ft].UL[3]));
+					if (c2)
+						C2PushVfLane32(*c2, ft, 3);
+					else
+						Ld32(Addr(&VU0.VF[ft].UL[3]));
 					f.local_tee(w);
 					f.i32_const(0x7fffffff);
 					f.i32_and();
@@ -3781,7 +4124,10 @@ namespace
 					f.select();
 					SimdOp(S::I32x4Splat);
 					f.local_set(VLocal(1));
-					LdV(Addr(&VU0.VF[fs]));
+					if (c2)
+						C2PushVf(*c2, fs);
+					else
+						LdV(Addr(&VU0.VF[fs]));
 					f.local_tee(fsv);
 					f.local_get(VLocal(1));
 					SimdOp(S::I32x4GtS);
@@ -3831,7 +4177,9 @@ namespace
 				case C2::Rsqrt:
 				{
 					// VDIV / VSQRT / VRSQRT (VUops.cpp:1076-1170) + SYNCFDIV()
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
+					if (c2)
+						C2FlushFlags(*c2);
 					const u32 fsf = (code >> 21) & 3, ftf = (code >> 23) & 3;
 					const u32 sv = ILocal(2), tv = ILocal(3);
 					if (!m_t_ok)
@@ -3844,7 +4192,10 @@ namespace
 					f.i32_const(~0x30);
 					f.i32_and();
 					f.local_set(m_t);
-					Ld32(Addr(&VU0.VF[ft].UL[ftf]));
+					if (c2)
+						C2PushVfLane32(*c2, ft, ftf);
+					else
+						Ld32(Addr(&VU0.VF[ft].UL[ftf]));
 					f.local_set(tv);
 					if (o.type == C2::Sqrt)
 					{
@@ -3871,7 +4222,10 @@ namespace
 					}
 					else
 					{
-						Ld32(Addr(&VU0.VF[fs].UL[fsf]));
+						if (c2)
+							C2PushVfLane32(*c2, fs, fsf);
+						else
+							Ld32(Addr(&VU0.VF[fs].UL[fsf]));
 						f.local_set(sv);
 						// Check ft == 0.0 (exp == 0 after vuDouble)
 						f.local_get(tv);
@@ -4003,11 +4357,14 @@ namespace
 				case C2::ABS:
 				case C2::ITOF:
 				{
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					if (ft == 0)
 						return;
 					const u32 r = VLocal(1);
-					LdV(Addr(&VU0.VF[fs]));
+					if (c2)
+						C2PushVf(*c2, fs);
+					else
+						LdV(Addr(&VU0.VF[fs]));
 					if (o.type == C2::MR32)
 					{
 						static constexpr u8 rot[16] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3};
@@ -4028,16 +4385,25 @@ namespace
 						}
 					}
 					f.local_set(r);
-					StoreMerged(Addr(&VU0.VF[ft]), r, dest);
+					if (c2)
+					{
+						const bool src_clean = (o.type == C2::ITOF) || ((c2->clean & (1ull << fs)) != 0);
+						C2StoreVf(*c2, ft, r, dest, src_clean);
+					}
+					else
+						StoreMerged(Addr(&VU0.VF[ft]), r, dest);
 					return;
 				}
 				case C2::FTOI:
 				{
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					if (ft == 0)
 						return;
 					const u32 u = VLocal(0), r = VLocal(1);
-					LdV(Addr(&VU0.VF[fs]));
+					if (c2)
+						C2PushVf(*c2, fs);
+					else
+						LdV(Addr(&VU0.VF[fs]));
 					if (o.sub)
 					{
 						Splat(0x3f800000u + (o.sub << 23));
@@ -4058,15 +4424,52 @@ namespace
 					SimdOp(S::I32x4GeU);
 					SimdOp(S::V128Bitselect);
 					f.local_set(r);
-					StoreMerged(Addr(&VU0.VF[ft]), r, dest);
+					if (c2)
+						C2StoreVf(*c2, ft, r, dest, /*src_clean=*/false);
+					else
+						StoreMerged(Addr(&VU0.VF[ft]), r, dest);
 					return;
 				}
 				case C2::Fmac:
 				{
 					// applyBinaryMACOp / applyTernaryMACOp and their broadcasts (VUops.cpp).
-					StoreVU0Code(code);
+					C2NoteCode(c2, code);
 					const int bc = o.bc;
-					const u32 a = VLocal(0), b = VLocal(1), c = VLocal(2), r = VLocal(3);
+					const u32 r = VLocal(3);
+					if (c2)
+					{
+						if (o.k == FMADD || o.k == FMSUB)
+							f.local_get(C2GetClampedLocal(*c2, kVfAcc));
+						f.local_get(C2GetClampedLocal(*c2, fs));
+						if (bc < 0)
+							f.local_get(C2GetClampedLocal(*c2, ft));
+						else if (bc < 4)
+							C2PushBroadcast32(C2GetClampedLocal(*c2, ft), static_cast<u32>(bc));
+						else
+						{
+							f.i32_const(0);
+							f.simd_mem(S::V128Load32Splat, Addr(&VU0.VI[(bc == 4) ? REG_I : REG_Q].UL), 2);
+							f.local_set(VLocal(1));
+							Clamp(VLocal(1));
+							f.local_get(VLocal(1));
+						}
+						if (o.k == FMADD || o.k == FMSUB)
+						{
+							SimdOp(S::F32x4Mul);
+							SimdOp(o.k == FMADD ? S::F32x4Add : S::F32x4Sub);
+						}
+						else
+							SimdOp(o.k == FADD ? S::F32x4Add : o.k == FSUB ? S::F32x4Sub : S::F32x4Mul);
+						f.local_set(r);
+						C2RecordFmacFlags(*c2, r, dest);
+						if (o.acc || fd != 0)
+						{
+							Clamp(r);
+							C2StoreVf(*c2, o.acc ? kVfAcc : fd, r, dest, /*src_clean=*/true);
+						}
+						return;
+					}
+					const u32 a = VLocal(0), b = VLocal(1), c = VLocal(2);
 					LdV(Addr(&VU0.VF[fs]));
 					f.local_set(a);
 					Clamp(a);
@@ -4202,6 +4605,283 @@ namespace
 			if (m_pending || m_cyc_dirty)
 				m_cyc_dirty = true;
 			return true;
+		}
+
+		// ---- runs of COP2 / VU0 macro instructions --------------------------------------------------------
+		// Consecutive COP2 / LQC2 / SQC2 instructions (with optional non-trapping ALU/FPU fillers) share one
+		// VPU_STAT check, keep VU0.VF[0..31]/ACC in v128 locals across the run, skip redundant vuDouble clamps
+		// on clean results and cached operands, coalesce adjacent LQC2/SQC2 page+VTLB checks, and fold
+		// intermediate FMAC MAC/status flags into sticky accumulators until read or flushed.
+		struct Cop2RunOp
+		{
+			u32 code;
+			Decoded d;
+			Cop2Op c2op;
+			bool is_cop2;
+		};
+
+		static bool IsCop2RunOp(u32 code, const Decoded& d, Cop2Op* out)
+		{
+			*out = {};
+			if (d.kind == Kind::LQC2 || d.kind == Kind::SQC2)
+				return (EEJit::g_dbgmask & 0x10000) == 0;
+			if (d.kind == Kind::COP2)
+			{
+				const Cop2Op o = DecodeCop2(code);
+				if (o.type == C2::None || o.type == C2::VuMem)
+					return false;
+				if (EEJit::g_dbgmask & (1u << static_cast<int>(o.type)))
+					return false;
+				*out = o;
+				return true;
+			}
+			return false;
+		}
+
+		std::vector<Cop2RunOp> FindCop2Run(u32 pc, u32 limit)
+		{
+			std::vector<Cop2RunOp> run;
+			const u32 code0 = Word(pc);
+			const Decoded d0 = Decode(code0);
+			Cop2Op c2op0;
+			if (!IsCop2RunOp(code0, d0, &c2op0))
+				return run;
+			bool in_sq = false;
+			u32 sq_rs = 0;
+			s32 sq_imm0 = 0, sq_lo = 0, sq_hi = 0;
+			u32 cop2_count = 0;
+			for (u32 a = pc; a < m_page + 4096 && run.size() < limit; a += 4)
+			{
+				const u32 code = Word(a);
+				const Decoded d = Decode(code);
+				Cop2Op c2op;
+				if (in_sq)
+				{
+					// Only one coalesced SQC2 group at the tail of a run (an SQC2 hitting a HW FIFO could start
+					// VU0 micro mode, so subsequent COP2 ops must recheck VPU_STAT).
+					if (d.kind != Kind::SQC2 || (EEJit::g_dbgmask & 0x10000) || Rs(code) != sq_rs)
+						break;
+					const s32 delta = Imm(code) - sq_imm0;
+					const s32 nlo = std::min(sq_lo, delta), nhi = std::max(sq_hi, delta + 16);
+					if (nhi - nlo > 4096)
+						break;
+					sq_lo = nlo;
+					sq_hi = nhi;
+					run.push_back({code, d, {}, true});
+					cop2_count++;
+					continue;
+				}
+				if (IsCop2RunOp(code, d, &c2op))
+				{
+					if (d.kind == Kind::SQC2)
+					{
+						in_sq = true;
+						sq_rs = Rs(code);
+						sq_imm0 = Imm(code);
+						sq_lo = 0;
+						sq_hi = 16;
+					}
+					run.push_back({code, d, c2op, true});
+					cop2_count++;
+					continue;
+				}
+				if (RunFiller(d.kind))
+				{
+					run.push_back({code, d, {}, false});
+					continue;
+				}
+				break;
+			}
+			while (!run.empty() && !run.back().is_cop2)
+				run.pop_back();
+			if (cop2_count < 2)
+				run.clear();
+			return run;
+		}
+
+		void EmitCop2Run(u32 pc, const std::vector<Cop2RunOp>& run)
+		{
+			Function& f = m_fn;
+			Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
+			f.i32_const(1);
+			f.i32_and();
+			f.if_unlikely();
+			{
+				const RegState saved = Regs();
+				const u32 saved_pending = m_pending;
+				const bool saved_dirty = m_cyc_dirty;
+				m_pending += run[0].d.op->cycles;
+				StorePcCode(pc, run[0].code);
+				FlushCycles();
+				WritebackAll();
+				CallVoid(FnIndex(run[0].d.op->interpret));
+				Leave(kAnyPc, false);
+				m_pending = saved_pending;
+				m_cyc_dirty = saved_dirty;
+				Regs() = saved;
+			}
+			f.end();
+
+			Cop2Cache c2;
+			u32 i = 0;
+			while (i < run.size())
+			{
+				const Cop2RunOp& o0 = run[i];
+				if (!o0.is_cop2)
+				{
+					EmitInstruction(pc + i * 4, o0.code, o0.d, false);
+					i++;
+					continue;
+				}
+				if (o0.d.kind == Kind::LQC2 || o0.d.kind == Kind::SQC2)
+				{
+					const bool is_load = (o0.d.kind == Kind::LQC2);
+					if (!is_load)
+						C2FlushAll(c2, /*keep_state=*/false); // memory up to date before any SQC2 slow path
+					const u32 rs = Rs(o0.code);
+					const s32 imm0 = Imm(o0.code);
+					s32 lo = 0, hi = 16;
+					u32 n = 1;
+					while (i + n < run.size() && run[i + n].d.kind == o0.d.kind && Rs(run[i + n].code) == rs)
+					{
+						const s32 delta = Imm(run[i + n].code) - imm0;
+						const s32 nlo = std::min(lo, delta), nhi = std::max(hi, delta + 16);
+						if (nhi - nlo > 4096)
+							break;
+						lo = nlo;
+						hi = nhi;
+						n++;
+					}
+					if (!m_hb_ok)
+					{
+						m_hb = f.local(ValType::I32);
+						m_hb_ok = true;
+					}
+					Ensure(rs);
+					const RegState pre_mem = Regs();
+					const u32 pending_before = m_pending;
+					const bool cyc_dirty_before = m_cyc_dirty;
+					const Cop2Cache c2_before = c2;
+					f.block(); // mem_done
+					f.block(); // mem_slow
+					LoadGPR32(rs);
+					if (imm0 + lo != 0)
+					{
+						f.i32_const(imm0 + lo);
+						f.i32_add();
+					}
+					f.local_tee(m_a); // a + lo
+					f.local_get(m_a);
+					f.i32_const(hi - lo - 1);
+					f.i32_add();
+					f.i32_xor();
+					f.i32_const(12);
+					f.i32_shr_u();
+					f.br_if(0);
+					f.local_get(m_a);
+					f.i32_const(12);
+					f.i32_shr_u();
+					f.i32_const(3);
+					f.i32_shl();
+					f.i64_load(static_cast<u32>(s_vmap_base));
+					f.local_get(m_a);
+					f.i64_extend_i32_u();
+					f.i64_add();
+					f.local_tee(m_v);
+					f.i64_const(0);
+					f.i64_lt_s();
+					f.br_if(0);
+					EEJIT_CHECK(Regs() == pre_mem);
+					f.local_get(m_v);
+					f.i32_wrap_i64();
+					f.local_set(m_hb);
+					u64 written_vf = 0;
+					for (u32 k = 0; k < n; k++)
+					{
+						const Cop2RunOp& op = run[i + k];
+						const u32 rt = Rt(op.code);
+						const u32 off = static_cast<u32>((Imm(op.code) - imm0) - lo);
+						m_pending += op.d.op->cycles;
+						s_native_instrs++;
+						if (is_load)
+						{
+							if (rt != 0)
+							{
+								f.local_get(m_hb);
+								f.v128_load(off);
+								f.local_set(VfLocal(rt));
+								C2InvalidateClamped(c2, rt);
+								const u64 bit = 1ull << rt;
+								c2.loaded |= bit;
+								c2.dirty |= bit;
+								c2.clean &= ~bit;
+								written_vf |= bit;
+							}
+						}
+						else
+						{
+							f.local_get(m_hb);
+							if (c2.loaded & (1ull << rt))
+								f.local_get(VfLocal(rt));
+							else
+								LdV(VfAddr(rt));
+							f.v128_store(off);
+						}
+					}
+					if (!is_load)
+					{
+						f.local_get(m_hb);
+						CodeWrites::EmitNoteWrite(f);
+					}
+					f.br(1);
+					f.end(); // mem_slow
+					const u32 pending_after = m_pending;
+					Regs() = pre_mem;
+					m_pending = pending_before;
+					m_cyc_dirty = cyc_dirty_before;
+					if (is_load)
+					{
+						Cop2Cache c2_slow = c2_before;
+						C2FlushAll(c2_slow, /*keep_state=*/false);
+					}
+					for (u32 k = 0; k < n; k++)
+					{
+						const Cop2RunOp& op = run[i + k];
+						const u32 op_pc = pc + (i + k) * 4;
+						m_pending += op.d.op->cycles;
+						StorePcCode(op_pc, op.code);
+						FlushCyclesSlowPath();
+						if (m_pending || m_cyc_dirty)
+							m_cyc_dirty = true;
+						WritebackAll();
+						CallVoid(FnIndex(op.d.op->interpret));
+						CheckPc(op_pc + 4);
+					}
+					EEJIT_CHECK(m_pending == pending_after);
+					if (is_load)
+					{
+						u64 w = written_vf;
+						while (w)
+						{
+							const u32 r = static_cast<u32>(__builtin_ctzll(w));
+							w &= w - 1;
+							LdV(VfAddr(r));
+							f.local_set(VfLocal(r));
+						}
+					}
+					Reconcile(pre_mem);
+					f.end(); // mem_done
+					if (m_pending || m_cyc_dirty)
+						m_cyc_dirty = true;
+					i += n;
+					continue;
+				}
+				m_pending += o0.d.op->cycles;
+				s_native_instrs++;
+				EmitCop2Body(o0.code, o0.c2op, &c2);
+				i++;
+			}
+			C2FlushAll(c2, /*keep_state=*/false);
 		}
 
 		// LDL/LDR/SDL/SDR on the aligned doubleword at the host address in m_v, for the guest address in m_a.
@@ -4954,6 +5634,16 @@ namespace
 						next->push_back(pc + 8);
 					break;
 				}
+				const std::vector<Cop2RunOp> c2run = FindCop2Run(pc, kMaxBlockInstrs - count + 1);
+				if (!c2run.empty())
+				{
+					EmitCop2Run(pc, c2run);
+					const u32 n = static_cast<u32>(c2run.size());
+					count += n - 1;
+					s_guest_instrs += n - 1;
+					pc += 4 * n;
+					continue;
+				}
 				const std::vector<RunOp> run = FindRun(pc, kMaxBlockInstrs - count + 1);
 				if (!run.empty())
 				{
@@ -4989,6 +5679,12 @@ namespace
 		WasmJit::RegCache m_regs;
 		u32 m_a, m_j, m_cyc, m_f;
 		u32 m_vloc[8] = {};
+		u32 m_vf_loc[33] = {};
+		u64 m_vf_loc_ok = 0;
+		u32 m_c2_clamped_loc[4] = {};
+		bool m_c2_clamped_ok[4] = {};
+		u32 m_c2_flag_loc[5] = {};
+		bool m_c2_flag_ok[5] = {};
 		u32 m_t = 0;
 		u32 m_iloc[4] = {};
 		bool m_iloc_ok[4] = {};
