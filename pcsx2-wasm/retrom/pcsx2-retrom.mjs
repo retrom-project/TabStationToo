@@ -26,6 +26,10 @@ const FD_PIXELS = 3;
 const FD_WORDS = 5;
 const MAX_FRAME_DIM = 8192;
 const MEMCARD_STATUS_BUSY = 1;
+const MIN_SURFACE_WIDTH = 320;
+const MIN_SURFACE_HEIGHT = 240;
+const MAX_SURFACE_WIDTH = 1920;
+const MAX_SURFACE_HEIGHT = 1440;
 export const DEFAULT_DISPLAY_ASPECT_RATIO = 4 / 3;
 
 export function computeSurfaceSize(viewportWidth, viewportHeight, dpr = 1, aspectRatio = DEFAULT_DISPLAY_ASPECT_RATIO) {
@@ -34,8 +38,11 @@ export function computeSurfaceSize(viewportWidth, viewportHeight, dpr = 1, aspec
   const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 640;
   const vh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 480;
   const fittedHeight = (vw / vh) >= safeAspect ? vh : vw / safeAspect;
-  const height = Math.max(240, Math.min(1440, Math.round(fittedHeight * safeDpr)));
-  const width = Math.max(320, Math.min(1920, Math.round(height * safeAspect)));
+  const maxHeight = Math.min(MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH / safeAspect);
+  const minHeight = Math.min(maxHeight, Math.max(MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH / safeAspect));
+  const clampedHeight = Math.max(minHeight, Math.min(maxHeight, fittedHeight * safeDpr));
+  const height = Math.max(1, Math.min(MAX_SURFACE_HEIGHT, Math.round(clampedHeight)));
+  const width = Math.max(1, Math.min(MAX_SURFACE_WIDTH, Math.round(clampedHeight * safeAspect)));
   return { width, height, dpr: safeDpr };
 }
 
@@ -83,6 +90,8 @@ export async function createRetromPcsx2(options) {
   let framePort = null;
   let resizeObserver = null;
   let onWindowResize = null;
+  let dprMediaQuery = null;
+  let onDprChange = null;
   let rafId = 0;
   let frameDescPtr = 0;
   let last2dSeq = 0;
@@ -133,6 +142,11 @@ export async function createRetromPcsx2(options) {
     if (onWindowResize) {
       win.removeEventListener('resize', onWindowResize);
       onWindowResize = null;
+    }
+    if (dprMediaQuery && onDprChange) {
+      dprMediaQuery.removeEventListener?.('change', onDprChange);
+      dprMediaQuery = null;
+      onDprChange = null;
     }
     if (framePort) {
       framePort.onmessage = null;
@@ -466,6 +480,24 @@ export async function createRetromPcsx2(options) {
     }
     onWindowResize = () => pushSurfaceSize();
     win.addEventListener('resize', onWindowResize);
+    const watchDpr = () => {
+      if (stopped || typeof win.matchMedia !== 'function') {
+        return;
+      }
+      if (dprMediaQuery && onDprChange) {
+        dprMediaQuery.removeEventListener?.('change', onDprChange);
+      }
+      const currentDpr = win.devicePixelRatio || 1;
+      const mq = win.matchMedia(`(resolution: ${currentDpr}dppx)`);
+      const handler = () => {
+        pushSurfaceSize();
+        watchDpr();
+      };
+      dprMediaQuery = mq;
+      onDprChange = handler;
+      mq.addEventListener?.('change', handler, { once: true });
+    };
+    watchDpr();
 
     rafId = win.requestAnimationFrame(draw2dLoop);
 
