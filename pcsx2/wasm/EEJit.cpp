@@ -1393,6 +1393,8 @@ namespace
 	// The word at pc in a snapshot (CodeSnapshot), if its page is in it.
 	const u32* SnapWord(const CodeSnapshot* snap, u32 pc);
 
+	u32 WaitLoopBit();
+
 	class BlockCompiler
 	{
 	public:
@@ -5361,15 +5363,33 @@ namespace
 			EmitInstruction(pc, code, d, true);
 		}
 
-		// A taken branch after its delay slot, with cpuBlockCycles written: intJitBranchEnd(target)
+		// A taken branch after its delay slot: intJitBranchEnd(target) with pending delta cycles passed directly
 		// (EmitBranchEndFunction()). Pushes 0 on the fast path (cpuRegs.pc == target and cpuBlockCycles < 1<<20),
 		// or 1 if an event/exception/slow path ran.
+		void PushDeltaCycles()
+		{
+			Function& f = m_fn;
+			if (m_cyc_dirty && m_pending)
+			{
+				f.local_get(m_cyc);
+				PushPending();
+				f.i32_add();
+			}
+			else if (m_cyc_dirty)
+				f.local_get(m_cyc);
+			else if (m_pending)
+				PushPending();
+			else
+				f.i32_const(0);
+		}
+
 		void EmitBranchEnd(u32 target)
 		{
 			if (target != kAnyPc)
 				m_fn.i32_const(static_cast<s32>(target));
 			else
 				m_fn.local_get(m_j);
+			PushDeltaCycles();
 			m_fn.call(kFnBranchEnd);
 		}
 
@@ -5435,15 +5455,183 @@ namespace
 				Set64(r);
 			};
 			// Taken: delay slot, then the interpreter's branch end, then leave. `target`: btarget, jtarget (also in
-			// m_j), or kAnyPc for m_j's.
-			auto taken = [&](u32 target) {
+			// m_j), or kAnyPc for m_j's. When this is a self-loop back-edge (target == m_loop_start inside a WASM
+			// loop), jump back to the loop header keeping GPRs/FPRs in locals until an event/trace/SMC/spin fires.
+			auto taken = [&](u32 target, bool self_backedge = false) {
 				const u32 saved_pending = m_pending;
 				const bool saved_dirty = m_cyc_dirty;
 				const RegState saved_regs = SaveRegs();
-				EmitDelaySlot(pc + 4);
-				FlushCycles();
-				WritebackAll();
 				const s32 site = (target == btarget && SpinClassOf(d.kind) == SpinClass::Branch) ? AddSpinSite(pc, btarget) : -1;
+				if (self_backedge)
+				{
+					const u32 ds_code = Word(pc + 4);
+					const Decoded ds_d = Decode(ds_code);
+					const bool pure_ds = RunFiller(ds_d.kind);
+					if (pure_ds)
+					{
+						s_guest_instrs++;
+						EmitInstruction(pc + 4, ds_code, ds_d, true);
+					}
+					else
+						EmitDelaySlot(pc + 4);
+
+					const u32 b = ILocal(0), r = ILocal(1), t = ILocal(2);
+					f.block(); // exit_loop
+					if (!pure_ds)
+					{
+						f.i32_const(0);
+						f.i32_load(Addr(&cpuRegs.branch));
+						f.i32_eqz();
+						f.br_if(0);
+					}
+					if (m_loop_has_stores)
+					{
+						const u32 page = (Addr(m_host_addr) + (m_loop_start - m_page)) >> 12;
+						f.i32_const(0);
+						f.i32_load(static_cast<u32>(reinterpret_cast<uptr>(&CodeWrites::g_gen[page])));
+						f.i32_const(0);
+						f.i32_load(static_cast<u32>(reinterpret_cast<uptr>(m_checked)));
+						f.i32_ne();
+						f.br_if(0);
+					}
+					f.i32_const(0);
+					f.i32_load8_u(Addr(&EEJit::g_trace));
+					f.i32_const(0);
+					f.i32_load8_u(Addr(intJitBiosHooksActive()));
+					f.i32_or();
+					f.br_if(0);
+					if (site >= 0)
+					{
+						const u32 wait = static_cast<u32>(reinterpret_cast<uptr>(&s_spin_wait[site]));
+						f.i32_const(0);
+						f.i32_load(wait);
+						f.i32_eqz();
+						f.br_if(0);
+					}
+					f.i32_const(0);
+					f.i32_load(Addr(intJitBlockCycles()));
+					if (m_cyc_dirty)
+					{
+						f.local_get(m_cyc);
+						f.i32_add();
+					}
+					if (m_pending)
+					{
+						PushPending();
+						f.i32_add();
+					}
+					f.local_set(b);
+					f.i32_const(0);
+					f.i32_load8_s(Addr(&EmuConfig.Speedhacks.EECycleRate));
+					f.local_tee(r);
+					f.i32_eqz();
+					f.local_get(b);
+					f.i32_const(40);
+					f.i32_le_u();
+					f.local_get(r);
+					f.i32_const(1);
+					f.i32_le_s();
+					f.i32_and();
+					f.i32_or();
+					f.if_(static_cast<u8>(ValType::I32));
+					{
+						f.local_get(b);
+						f.i32_const(3);
+						f.i32_shr_u();
+					}
+					f.else_();
+					{
+						f.local_get(r);
+						f.i32_const(1);
+						f.i32_ne();
+						f.br_if(1); // other cycle rates fall out to EmitBranchEnd
+						f.local_get(b);
+						f.i32_const(3);
+						f.i32_shr_u();
+						f.f32_convert_i32_u();
+						f.f32_const(1.3f);
+						f.f32_div();
+						f.i32_trunc_f32_u();
+					}
+					f.end();
+					f.local_tee(t);
+					f.i32_const(1);
+					f.local_get(t);
+					f.select();
+					// WaitLoop extra +1 cycle when intLastBranchTo == start && WaitLoop (non-skip guaranteed for RAM self-loops).
+					f.i32_const(0);
+					f.i32_load(Addr(intJitLastBranchTo()));
+					f.i32_const(static_cast<s32>(m_loop_start));
+					f.i32_eq();
+					f.i32_const(0);
+					f.i32_load(Addr(&EmuConfig.Speedhacks.bitset));
+					f.i32_const(static_cast<s32>(WaitLoopBit()));
+					f.i32_and();
+					f.i32_const(0);
+					f.i32_ne();
+					f.i32_and();
+					f.i32_add();
+					f.i64_extend_i32_u();
+					f.i32_const(0);
+					f.i64_load(Addr(&cpuRegs.cycle));
+					f.i64_add();
+					f.local_tee(m_k);
+					f.i32_const(0);
+					f.i64_load(Addr(&cpuRegs.nextEventCycle));
+					f.i64_sub();
+					f.i64_const(0);
+					f.i64_ge_s();
+					f.br_if(0);
+					// Fast back-edge commit: keep GPRs/FPRs in locals and jump straight to loop header.
+					f.i32_const(0);
+					f.local_get(m_k);
+					f.i64_store(Addr(&cpuRegs.cycle));
+					f.i32_const(0);
+					f.local_get(b);
+					f.i32_const(7);
+					f.i32_and();
+					f.i32_store(Addr(intJitBlockCycles()));
+					f.i32_const(0);
+					f.i32_const(static_cast<s32>(m_loop_start));
+					f.i32_store(Addr(intJitLastBranchTo()));
+					if (!pure_ds)
+					{
+						f.i32_const(0);
+						f.i32_const(0);
+						f.i32_store(Addr(&cpuRegs.branch));
+					}
+					if (m_cyc_dirty)
+					{
+						f.i32_const(0);
+						f.local_set(m_cyc);
+					}
+					if (site >= 0)
+					{
+						const u32 wait = static_cast<u32>(reinterpret_cast<uptr>(&s_spin_wait[site]));
+						f.i32_const(0);
+						f.i32_const(0);
+						f.i32_load(wait);
+						f.i32_const(1);
+						f.i32_sub();
+						f.i32_store(wait);
+					}
+					const RegState pre_reconcile = SaveRegs();
+					Reconcile(m_loop_header_regs);
+					f.br(f.depth() - m_loop_depth);
+					f.end(); // exit_loop
+					RestoreRegs(pre_reconcile);
+					if (pure_ds)
+					{
+						StorePcCode(pc + 4, ds_code);
+						f.i32_const(0);
+						f.i32_const(1);
+						f.i32_store(Addr(&cpuRegs.branch));
+					}
+				}
+				else
+					EmitDelaySlot(pc + 4);
+
+				WritebackAll();
 				const bool target_in_page = target != kAnyPc && in_page(target);
 				if (site < 0 && s_link && !target_in_page)
 				{
@@ -5452,6 +5640,7 @@ namespace
 						f.i32_const(static_cast<s32>(target));
 					else
 						f.local_get(m_j);
+					PushDeltaCycles();
 					f.return_call(kFnBranchEndLookup);
 				}
 				else
@@ -5578,7 +5767,7 @@ namespace
 			}
 			}
 			f.if_();
-			taken(btarget);
+			taken(btarget, m_in_self_loop && !links && btarget == m_loop_start);
 			f.end();
 			if (in_page(btarget))
 				next->push_back(btarget);
@@ -5624,6 +5813,186 @@ namespace
 		std::vector<std::pair<size_t, u32>> m_links; // tail calls to patch: body offset, target PC
 
 	private:
+		struct SelfLoopInfo
+		{
+			bool ok = false;
+			bool has_stores = false;
+			u64 gpr_used = 0;
+			u64 gpr_written = 0;
+			u64 fpu_used = 0;
+			u64 fpu_written = 0;
+		};
+
+		SelfLoopInfo AnalyzeSelfLoop(u32 start, u32 end)
+		{
+			SelfLoopInfo info;
+			// Require tracked main-RAM page and non-idle-hook address so WaitLoop PSM(pc) != 0 and g_gen hold.
+			if (!m_tracked || start == 0x81fc0 || (start & 0x1fffffff) >= Ps2MemSize::MainRam)
+				return info;
+			u32 last_backedge = 0;
+			bool found = false;
+			for (u32 a = start; a < end;)
+			{
+				const u32 code = Word(a);
+				const Decoded d = Decode(code);
+				if (d.kind == Kind::Fallback || d.kind == Kind::MTC0 || d.kind == Kind::DI || d.kind == Kind::EI)
+					break;
+				if (IsNativeBranch(d.kind))
+				{
+					const bool ds_ok = (a + 4 < m_page + 4096) && !IsBranch(Decode(Word(a + 4)));
+					if (!ds_ok)
+						break;
+					const Decoded ds = Decode(Word(a + 4));
+					if (ds.kind == Kind::Fallback || ds.kind == Kind::MTC0 || ds.kind == Kind::DI || ds.kind == Kind::EI)
+						break;
+					if (d.kind == Kind::J || d.kind == Kind::JAL || d.kind == Kind::JR || d.kind == Kind::JALR)
+						break;
+					const bool links = d.kind == Kind::BLTZAL || d.kind == Kind::BGEZAL ||
+									   d.kind == Kind::BLTZALL || d.kind == Kind::BGEZALL;
+					const u32 btarget = a + 4 + (Imm(code) << 2);
+					if (!links && btarget == start)
+					{
+						found = true;
+						last_backedge = a;
+					}
+					const bool likely = d.kind == Kind::BEQL || d.kind == Kind::BNEL || d.kind == Kind::BLEZL ||
+										d.kind == Kind::BGTZL || d.kind == Kind::BLTZL || d.kind == Kind::BGEZL ||
+										d.kind == Kind::BLTZALL || d.kind == Kind::BGEZALL || d.kind == Kind::BC1FL ||
+										d.kind == Kind::BC1TL;
+					a += likely ? 8 : 4;
+					continue;
+				}
+				if (IsBranch(d))
+					break;
+				a += 4;
+			}
+			if (!found)
+				return info;
+
+			u64 gpr_wide = 0;
+			auto note_gpr_r = [&](u32 r) { if (r) info.gpr_used |= (1ull << r); };
+			auto note_gpr_w = [&](u32 r) { if (r) { info.gpr_used |= (1ull << r); info.gpr_written |= (1ull << r); } };
+			auto note_fpu_r = [&](u32 r) { info.fpu_used |= (1ull << r); };
+			auto note_fpu_w = [&](u32 r) { info.fpu_used |= (1ull << r); info.fpu_written |= (1ull << r); };
+
+			for (u32 a = start; a <= last_backedge + 4; a += 4)
+			{
+				const u32 code = Word(a);
+				const Decoded d = Decode(code);
+				const u32 rs = Rs(code), rt = Rt(code), rd = Rd(code), fd = Sa(code);
+				switch (d.kind)
+				{
+					case Kind::Nop: break;
+					case Kind::SLL: case Kind::SRL: case Kind::SRA:
+					case Kind::DSLL: case Kind::DSRL: case Kind::DSRA:
+					case Kind::DSLL32: case Kind::DSRL32: case Kind::DSRA32:
+						note_gpr_r(rt); note_gpr_w(rd); break;
+					case Kind::SLLV: case Kind::SRLV: case Kind::SRAV:
+					case Kind::DSLLV: case Kind::DSRLV: case Kind::DSRAV:
+					case Kind::ADDU: case Kind::SUBU: case Kind::DADDU: case Kind::DSUBU:
+					case Kind::AND: case Kind::OR: case Kind::XOR: case Kind::NOR:
+					case Kind::SLT: case Kind::SLTU: case Kind::MOVZ: case Kind::MOVN:
+						note_gpr_r(rs); note_gpr_r(rt); note_gpr_w(rd); break;
+					case Kind::MULT: case Kind::MULTU: case Kind::MADD: case Kind::MADDU:
+						note_gpr_r(rs); note_gpr_r(rt); note_gpr_w(rd);
+						info.gpr_used |= (1ull << kHI) | (1ull << kLO);
+						info.gpr_written |= (1ull << kHI) | (1ull << kLO);
+						break;
+					case Kind::MULT1: case Kind::MULTU1: case Kind::MADD1: case Kind::MADDU1:
+						note_gpr_r(rs); note_gpr_r(rt); note_gpr_w(rd); break;
+					case Kind::DIV: case Kind::DIVU:
+						note_gpr_r(rs); note_gpr_r(rt);
+						info.gpr_used |= (1ull << kHI) | (1ull << kLO);
+						info.gpr_written |= (1ull << kHI) | (1ull << kLO);
+						break;
+					case Kind::DIV1: case Kind::DIVU1:
+						note_gpr_r(rs); note_gpr_r(rt); break;
+					case Kind::PLZCW:
+						note_gpr_r(rs); note_gpr_w(rd); break;
+					case Kind::MFHI: info.gpr_used |= (1ull << kHI); note_gpr_w(rd); break;
+					case Kind::MFLO: info.gpr_used |= (1ull << kLO); note_gpr_w(rd); break;
+					case Kind::MTHI: note_gpr_r(rs); info.gpr_used |= (1ull << kHI); info.gpr_written |= (1ull << kHI); break;
+					case Kind::MTLO: note_gpr_r(rs); info.gpr_used |= (1ull << kLO); info.gpr_written |= (1ull << kLO); break;
+					case Kind::MFSA: case Kind::MFHI1: case Kind::MFLO1: note_gpr_w(rd); break;
+					case Kind::MTSA: case Kind::MTHI1: case Kind::MTLO1: case Kind::MTSAB: case Kind::MTSAH: note_gpr_r(rs); break;
+					case Kind::MFC0: note_gpr_w(rt); break;
+					case Kind::ADDI: case Kind::ADDIU: case Kind::DADDIU: case Kind::SLTI: case Kind::SLTIU:
+					case Kind::ANDI: case Kind::ORI: case Kind::XORI: case Kind::LUI:
+						note_gpr_r(rs); note_gpr_w(rt); break;
+					case Kind::LB: case Kind::LBU: case Kind::LH: case Kind::LHU:
+					case Kind::LW: case Kind::LWU: case Kind::LD:
+						note_gpr_r(rs); note_gpr_w(rt); break;
+					case Kind::LDL: case Kind::LDR:
+						note_gpr_r(rs); note_gpr_r(rt); note_gpr_w(rt); break;
+					case Kind::SB: case Kind::SH: case Kind::SW: case Kind::SD: case Kind::SDL: case Kind::SDR:
+						note_gpr_r(rs); note_gpr_r(rt); info.has_stores = true; break;
+					case Kind::LQ:
+						note_gpr_r(rs); gpr_wide |= (1ull << rt); break;
+					case Kind::SQ:
+						note_gpr_r(rs); gpr_wide |= (1ull << rt); info.has_stores = true; break;
+					case Kind::Mmi: case Kind::QFSRV:
+						gpr_wide |= (1ull << rs) | (1ull << rt) | (1ull << rd); break;
+					case Kind::LWC1: note_gpr_r(rs); note_fpu_w(rt); break;
+					case Kind::SWC1: note_gpr_r(rs); note_fpu_r(rt); info.has_stores = true; break;
+					case Kind::LQC2: note_gpr_r(rs); break;
+					case Kind::SQC2: note_gpr_r(rs); info.has_stores = true; break;
+					case Kind::COP2:
+					{
+						const Cop2Op o = DecodeCop2(code);
+						if (o.type == C2::None)
+							return SelfLoopInfo{};
+						if (o.type == C2::QMFC2 || o.type == C2::QMTC2)
+							gpr_wide |= (1ull << rt);
+						else if (o.type == C2::CFC2)
+							note_gpr_w(rt);
+						else if (o.type == C2::CTC2)
+							note_gpr_r(rt);
+						break;
+					}
+					case Kind::MFC1: note_fpu_r(rd); note_gpr_w(rt); break;
+					case Kind::MTC1: note_gpr_r(rt); note_fpu_w(rd); break;
+					case Kind::CFC1: note_fpu_r(kFpuFcr31); note_gpr_w(rt); break;
+					case Kind::CTC1: note_gpr_r(rt); note_fpu_w(kFpuFcr31); break;
+					case Kind::ADD_S: case Kind::SUB_S: case Kind::MUL_S:
+						note_fpu_r(rd); note_fpu_r(rt); note_fpu_w(fd); note_fpu_w(kFpuFcr31); break;
+					case Kind::ADDA_S: case Kind::SUBA_S: case Kind::MULA_S:
+						note_fpu_r(rd); note_fpu_r(rt); note_fpu_w(kFpuAcc); note_fpu_w(kFpuFcr31); break;
+					case Kind::MADD_S: case Kind::MSUB_S:
+						note_fpu_r(kFpuAcc); note_fpu_r(rd); note_fpu_r(rt); note_fpu_w(fd); note_fpu_w(kFpuFcr31); break;
+					case Kind::MADDA_S: case Kind::MSUBA_S:
+						note_fpu_r(kFpuAcc); note_fpu_r(rd); note_fpu_r(rt); note_fpu_w(kFpuAcc); note_fpu_w(kFpuFcr31); break;
+					case Kind::DIV_S: case Kind::RSQRT_S:
+						note_fpu_r(rd); note_fpu_r(rt); note_fpu_w(fd); note_fpu_w(kFpuFcr31); break;
+					case Kind::SQRT_S:
+						note_fpu_r(rt); note_fpu_w(fd); note_fpu_w(kFpuFcr31); break;
+					case Kind::ABS_S: case Kind::NEG_S:
+						note_fpu_r(rd); note_fpu_w(fd); note_fpu_w(kFpuFcr31); break;
+					case Kind::MOV_S: case Kind::CVT_S: case Kind::CVT_W:
+						note_fpu_r(rd); note_fpu_w(fd); break;
+					case Kind::MAX_S: case Kind::MIN_S:
+						note_fpu_r(rd); note_fpu_r(rt); note_fpu_w(fd); note_fpu_w(kFpuFcr31); break;
+					case Kind::C_F: note_fpu_w(kFpuFcr31); break;
+					case Kind::C_EQ: case Kind::C_LT: case Kind::C_LE:
+						note_fpu_r(rd); note_fpu_r(rt); note_fpu_w(kFpuFcr31); break;
+					case Kind::BEQ: case Kind::BEQL: case Kind::BNE: case Kind::BNEL:
+						note_gpr_r(rs); note_gpr_r(rt); break;
+					case Kind::BLEZ: case Kind::BLEZL: case Kind::BGTZ: case Kind::BGTZL:
+					case Kind::BLTZ: case Kind::BLTZL: case Kind::BGEZ: case Kind::BGEZL:
+						note_gpr_r(rs); break;
+					case Kind::BLTZAL: case Kind::BGEZAL: case Kind::BLTZALL: case Kind::BGEZALL:
+						note_gpr_r(rs); note_gpr_w(31); break;
+					case Kind::BC1F: case Kind::BC1T: case Kind::BC1FL: case Kind::BC1TL:
+						note_fpu_r(kFpuFcr31); break;
+					default:
+						return SelfLoopInfo{};
+				}
+			}
+			info.gpr_used &= ~(1ull | gpr_wide);
+			info.gpr_written &= ~(1ull | gpr_wide);
+			info.ok = true;
+			return info;
+		}
+
 		Function& CompileLoop(u32 start, std::vector<u32>* next)
 		{
 			Function& f = m_fn;
@@ -5640,6 +6009,35 @@ namespace
 				f.i64_const(1);
 				f.i64_add();
 				f.i64_store(a);
+			}
+
+			const SelfLoopInfo sl = AnalyzeSelfLoop(start, end);
+			if (sl.ok)
+			{
+				u64 m = sl.gpr_used;
+				while (m)
+				{
+					const u32 r = static_cast<u32>(__builtin_ctzll(m));
+					m &= m - 1;
+					Ensure(r);
+				}
+				u64 fm = sl.fpu_used;
+				while (fm)
+				{
+					const u32 r = static_cast<u32>(__builtin_ctzll(fm));
+					fm &= fm - 1;
+					m_fpu.Ensure(r);
+				}
+				m_loop_header_regs = SaveRegs();
+				m_loop_header_regs.gpr.dirty = sl.gpr_written;
+				m_loop_header_regs.fpu.dirty = sl.fpu_written;
+				m_loop_header_regs.fpu_clean = 0;
+				RestoreRegs(m_loop_header_regs);
+				m_in_self_loop = true;
+				m_loop_start = start;
+				m_loop_has_stores = sl.has_stores;
+				f.loop();
+				m_loop_depth = f.depth();
 			}
 
 			u32 pc = start;
@@ -5703,6 +6101,11 @@ namespace
 				EmitInstruction(pc, code, d, false);
 				pc += 4;
 			}
+			if (m_in_self_loop)
+			{
+				f.end();
+				m_in_self_loop = false;
+			}
 			f.i32_const(0);
 			return f;
 		}
@@ -5743,6 +6146,11 @@ namespace
 		bool m_hb_ok = false;
 		u32 m_pending = 0; // cycles not yet written, before the Config factor
 		bool m_cyc_dirty = false; // m_cyc may be non-zero
+		bool m_in_self_loop = false;
+		bool m_loop_has_stores = false;
+		u32 m_loop_start = 0;
+		u32 m_loop_depth = 0;
+		RegState m_loop_header_regs;
 	};
 
 	// ------------------------------------------------------------------------------------------------------------
@@ -5868,14 +6276,12 @@ namespace
 		s_generation++;
 	}
 
-	// intUpdateCPUCycles() (pcsx2/Interpreter.cpp) inline for all standard EE cycle rates [-99..3], leaving the
-	// updated cpuRegs.cycle in local `c`. `b`, `r`, `t` are scratch i32 locals.
-	void EmitUpdateCycles(Function& f, u32 b, u32 r, u32 t, u32 c, u32 type_v_v)
+	// intUpdateCPUCycles() (pcsx2/Interpreter.cpp) inline from precomputed `b = cpuBlockCycles + delta` for all
+	// standard EE cycle rates [-99..3], leaving the updated cpuRegs.cycle in local `c`. When `wl_extra` is 1
+	// (non-skipped WaitLoop hit), folds the second intUpdateCPUCycles() call cleanly into the same update.
+	void EmitUpdateCyclesFromB(Function& f, u32 b, u32 r, u32 t, u32 c, u32 wl_extra, u32 type_v_v)
 	{
 		const u32 bc = Addr(intJitBlockCycles());
-		f.i32_const(0);
-		f.i32_load(bc);
-		f.local_set(b);
 		f.i32_const(0);
 		f.i32_load8_s(Addr(&EmuConfig.Speedhacks.EECycleRate));
 		f.local_tee(r);
@@ -5890,7 +6296,7 @@ namespace
 		f.i32_or();
 		f.if_();
 		{
-			// Fast path: cyclerate == 0, or (cpuBlockCycles <= 40 && cyclerate <= 1).
+			// Fast path: cyclerate == 0, or (b <= 40 && cyclerate <= 1).
 			f.local_get(b);
 			f.i32_const(3);
 			f.i32_shr_u();
@@ -5898,6 +6304,8 @@ namespace
 			f.i32_const(1);
 			f.local_get(t);
 			f.select();
+			f.local_get(wl_extra);
+			f.i32_add();
 			f.i64_extend_i32_u();
 			f.i32_const(0);
 			f.i64_load(Addr(&cpuRegs.cycle));
@@ -6000,10 +6408,37 @@ namespace
 				}
 				f.end();
 
+				// Second call when wl_extra == 1: for r <= 2 remainder <= 15 so adds 1; for r == 3 adds max(1, (b & 31) >> 3).
 				f.local_get(t);
 				f.i32_const(1);
 				f.local_get(t);
 				f.select();
+				f.local_get(wl_extra);
+				f.if_(static_cast<u8>(ValType::I32));
+				{
+					f.local_get(r);
+					f.i32_const(3);
+					f.i32_eq();
+					f.if_(static_cast<u8>(ValType::I32));
+					{
+						f.local_get(b);
+						f.i32_const(31);
+						f.i32_and();
+						f.i32_const(3);
+						f.i32_shr_u();
+						f.local_tee(t);
+						f.i32_const(1);
+						f.local_get(t);
+						f.select();
+					}
+					f.else_();
+					f.i32_const(1);
+					f.end();
+				}
+				f.else_();
+				f.i32_const(0);
+				f.end();
+				f.i32_add();
 				f.i64_extend_i32_u();
 				f.i32_const(0);
 				f.i64_load(Addr(&cpuRegs.cycle));
@@ -6032,8 +6467,16 @@ namespace
 			}
 			f.else_();
 			{
+				f.i32_const(0);
+				f.local_get(b);
+				f.i32_store(bc);
 				f.i32_const(static_cast<s32>(FnIndex(&intUpdateCPUCycles)));
 				f.call_indirect(type_v_v, 0);
+				f.local_get(wl_extra);
+				f.if_();
+				f.i32_const(static_cast<s32>(FnIndex(&intUpdateCPUCycles)));
+				f.call_indirect(type_v_v, 0);
+				f.end();
 				f.i32_const(0);
 				f.i64_load(Addr(&cpuRegs.cycle));
 				f.local_set(c);
@@ -6086,18 +6529,24 @@ namespace
 	// target as the last branch, with the WaitLoop speedhack) that may be skipped: the BIOS idle loop at 0x81fc0, a
 	// branch to the word after its delay slot, or a loop of up to 10 words whose first one has no physical pointer
 	// (PSM(target) == 0, vtlb_GetPhyPtr()). The JIT only runs from intExecute(), so Cpu is the interpreter there.
-	// When `and_lookup` is false: (target) -> (i32) returning 0 on fast path (pc==target && bc < 1<<20), 1 otherwise.
-	// When `and_lookup` is true: (target) -> (i32) directly dispatching `target` via s_pages on the fast path, or
+	// When `and_lookup` is false: (target, delta) -> (i32) returning 0 on fast path (pc==target && bc < 1<<20), 1 otherwise.
+	// When `and_lookup` is true: (target, delta) -> (i32) directly dispatching `target` via s_pages on the fast path, or
 	// tail-calling kFnLookup on the slow/event path.
 	Function EmitBranchEndFunction(u32 type_v_v, u32 type_i_v, bool and_lookup, u32 type_v_i)
 	{
-		Function f(1);
-		const u32 target = 0;
+		Function f(2);
+		const u32 target = 0, delta = 1;
 		const u32 t = f.local(ValType::I32);
 		const u32 b = f.local(ValType::I32);
 		const u32 r = f.local(ValType::I32);
+		const u32 wl_extra = f.local(ValType::I32);
 		const u32 v = f.local(ValType::I64);
 		const u32 c = f.local(ValType::I64);
+		f.i32_const(0);
+		f.i32_load(Addr(intJitBlockCycles()));
+		f.local_get(delta);
+		f.i32_add();
+		f.local_set(b);
 		f.block(); // slow
 		const u32 slow_depth = f.depth();
 		f.i32_const(0);
@@ -6107,12 +6556,15 @@ namespace
 		f.i32_load8_u(Addr(intJitBiosHooksActive()));
 		f.i32_or();
 		f.br_if(f.depth() - slow_depth);
-		// The wait loop test: intLastBranchTo == target && WaitLoop (rare, so avoid loading Speedhacks unless equal).
+		// The wait loop test: intLastBranchTo == target && WaitLoop (avoid loading Speedhacks unless equal).
 		f.i32_const(0);
 		f.i32_load(Addr(intJitLastBranchTo()));
 		f.local_get(target);
 		f.i32_eq();
-		f.if_unlikely();
+		if (and_lookup)
+			f.if_unlikely();
+		else
+			f.if_();
 		{
 			f.i32_const(0);
 			f.i32_load(Addr(&EmuConfig.Speedhacks.bitset));
@@ -6162,8 +6614,9 @@ namespace
 					f.br_if(f.depth() - slow_depth);
 				}
 				f.end();
-				// Not skipped: _doBranch_afterDelaySlot() still updates the cycles.
-				EmitUpdateCycles(f, b, r, t, c, type_v_v);
+				// Not skipped: fold _doBranch_afterDelaySlot()'s extra intUpdateCPUCycles() into the update below.
+				f.i32_const(1);
+				f.local_set(wl_extra);
 			}
 			f.end();
 		}
@@ -6178,7 +6631,7 @@ namespace
 		f.i32_const(0);
 		f.i32_const(0);
 		f.i32_store(Addr(&cpuRegs.branch));
-		EmitUpdateCycles(f, b, r, t, c, type_v_v);
+		EmitUpdateCyclesFromB(f, b, r, t, c, wl_extra, type_v_v);
 		// intBranchTest(), as intJitBranchTest(), when it has something to do (bios hooks already known 0 here).
 		f.i32_const(0);
 		f.i32_load8_u(Addr(&EEJit::g_trace));
@@ -6242,6 +6695,9 @@ namespace
 			f.return_();
 		}
 		f.end(); // slow
+		f.i32_const(0);
+		f.local_get(b);
+		f.i32_store(Addr(intJitBlockCycles()));
 		f.local_get(target);
 		f.i32_const(static_cast<s32>(FnIndex(&intJitBranchEnd)));
 		f.call_indirect(type_i_v, 0);
@@ -6363,7 +6819,7 @@ namespace
 		const u32 t_v_v = m.type({}, {});
 		const u32 t_i_v = m.type({ValType::I32}, {});
 		const u32 t_v_i = m.type({}, {ValType::I32});
-		const u32 t_i_i = m.type({ValType::I32}, {ValType::I32});
+		const u32 t_ii_i = m.type({ValType::I32, ValType::I32}, {ValType::I32});
 		m.import_memory("env", "mem", 0, 65536, true);
 		m.import_table("env", "table", 0);
 
@@ -6455,10 +6911,10 @@ namespace
 		}
 		// Fixed helpers at 0..3 (kFnBranchEnd, kFnBranchDue, kFnLookup, kFnBranchEndLookup), then blocks at kFnFirstBlock+i.
 		const u32 nblocks = static_cast<u32>(pcs.size());
-		m.add_function(t_i_i, EmitBranchEndFunction(t_v_v, t_i_v, false, 0));
+		m.add_function(t_ii_i, EmitBranchEndFunction(t_v_v, t_i_v, false, 0));
 		m.add_function(t_v_i, EmitBranchDueFunction());
 		m.add_function(t_v_i, EmitLookup(t_v_i));
-		m.add_function(t_i_i, EmitBranchEndFunction(t_v_v, t_i_v, true, t_v_i));
+		m.add_function(t_ii_i, EmitBranchEndFunction(t_v_v, t_i_v, true, t_v_i));
 		if (EEJit::g_stats)
 		{
 			m.name_function(kFnBranchEnd, "ee_branch_end");
