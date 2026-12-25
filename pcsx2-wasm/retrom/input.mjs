@@ -170,6 +170,7 @@ export function bindInput(module, canvas, win, onGesture) {
 
   const onKeyDown = (event) => {
     onGesture?.();
+    focused = true;
     if (stopped || paused || event.ctrlKey || event.altKey || event.metaKey) {
       return;
     }
@@ -186,6 +187,7 @@ export function bindInput(module, canvas, win, onGesture) {
   };
   const onPointerDown = () => {
     onGesture?.();
+    focused = true;
     canvas.focus();
   };
   const onBlur = () => {

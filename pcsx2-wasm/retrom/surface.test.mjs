@@ -3,7 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { DEFAULT_DISPLAY_ASPECT_RATIO, computeSurfaceSize } from './pcsx2-retrom.mjs';
+import {
+  DEFAULT_DISPLAY_ASPECT_RATIO,
+  collectBiosCompanionFiles,
+  computeSurfaceSize,
+} from './pcsx2-retrom.mjs';
 
 test('computeSurfaceSize fits 4:3 cleanly across aspect ratios and recovers after shrinking', () => {
   assert.equal(DEFAULT_DISPLAY_ASPECT_RATIO, 4 / 3);
@@ -42,4 +46,28 @@ test('pcsx2-retrom observes host container and DPR changes without observing can
   assert.match(src, /win\.removeEventListener\('resize',\s*onWindowResize\)/);
   assert.match(src, /win\.matchMedia\(`\(resolution:/);
   assert.match(src, /dprMediaQuery\.removeEventListener\?\.\('change',\s*onDprChange\)/);
+});
+
+test('collectBiosCompanionFiles maps optional rom1/rom2/nvm/mec payloads to /bios/bios.<ext>', () => {
+  assert.deepEqual(collectBiosCompanionFiles({ name: 'bios.bin', bytes: new Uint8Array(16) }), []);
+
+  const rom1 = new Uint8Array([1, 2, 3]);
+  const rom2 = new Uint8Array([4, 5, 6, 7]);
+  const nvm = new Uint8Array(1024);
+  const mec = new Uint8Array([0x03, 0x06, 0x02, 0x00]);
+  const files = collectBiosCompanionFiles({ rom1, rom2, nvm, mec });
+  assert.deepEqual(files.map((f) => f.path), [
+    '/bios/bios.rom1',
+    '/bios/bios.rom2',
+    '/bios/bios.nvm',
+    '/bios/bios.mec',
+  ]);
+  assert.equal(files[0].bytes, rom1);
+  assert.equal(files[1].bytes, rom2);
+  assert.equal(files[2].bytes, nvm);
+  assert.equal(files[3].bytes, mec);
+
+  assert.throws(() => collectBiosCompanionFiles({ rom2: new Uint8Array(0) }), /PCSX2_BIOS_INVALID/);
+  assert.throws(() => collectBiosCompanionFiles({ rom2: new Uint8Array(4 * 1024 * 1024 + 1) }), /PCSX2_BIOS_INVALID/);
+  assert.throws(() => collectBiosCompanionFiles({ rom1: [1, 2, 3] }), /PCSX2_BIOS_INVALID/);
 });

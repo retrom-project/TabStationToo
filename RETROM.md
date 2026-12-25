@@ -19,8 +19,17 @@ Minimal C++ fork patches: configurable `WebDisc` read timeout (`-disc-timeout 0`
 I/O manage idle timeouts), VM pause/resume exports (`pcsx2web_set_paused` / `pcsx2web_is_paused`),
 `ColorClip` mapping to core-spec filterable `RGBA16Float` in `GSDeviceWebGPU` (avoiding
 `RGBA16Unorm` `UnfilterableFloat` validation errors on `texture-formats-tier1` WebGPU adapters),
-and `PS_TEX_UNORM8` channel swizzle (`(0, 0, 0, r)`) in `GSDeviceWebGPU` / `tfx.wgsl` so paletted
+`PS_TEX_UNORM8` channel swizzle (`(0, 0, 0, r)`) in `GSDeviceWebGPU` / `tfx.wgsl` so paletted
 `Format::UNorm8` (`R8Unorm`) textures return palette indices in `.a` as required by PCSX2's HW
-renderer (matching Vulkan/OpenGL/DX11 `UNorm8` swizzle behavior).
+renderer (matching Vulkan/OpenGL/DX11 `UNorm8` swizzle behavior), `GSDeviceWebGPU` TFX pipeline
+key normalization (excluding dynamic blend constants) and mid-pass attachment clear/invalidation
+handling, `InputIsoFile` / `CDVDisoReader` support for MODE1/2352 raw CD images and `MODE1_RAW`
+CHDs, and `VuAddSubHack` ChopZero emulation in the WASM EE/VU0 JITs and VU0 interpreter.
 
-Run `node --test pcsx2-wasm/retrom/*.test.mjs` for disc-bridge, checkpoint, and input regressions.
+`pcsx2-wasm/retrom/checkpoint.mjs` initializes default `slot1.ps2` images as valid formatted 8 MiB
+PS2 MCFS memory cards (with Hamming ECC) so fresh launches do not require in-game formatting.
+`pcsx2-wasm/retrom/pcsx2-retrom.mjs` mounts primary BIOS at `/bios/bios.bin` and optional companion
+files (`options.bios.rom1`, `rom2`, `nvm`, `mec`) at `/bios/bios.<ext>` matching PCSX2's `LoadExtraRom`
+and NVRAM/MEC resolution.
+
+Run `node --test pcsx2-wasm/retrom/*.test.mjs` for disc-bridge, checkpoint, surface, and input regressions.

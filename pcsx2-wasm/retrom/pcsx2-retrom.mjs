@@ -32,6 +32,35 @@ const MAX_SURFACE_WIDTH = 1920;
 const MAX_SURFACE_HEIGHT = 1440;
 export const DEFAULT_DISPLAY_ASPECT_RATIO = 4 / 3;
 
+const BIOS_COMPANION_SPECS = [
+  { key: 'rom1', fileName: 'bios.rom1', maxBytes: 4 * 1024 * 1024 },
+  { key: 'rom2', fileName: 'bios.rom2', maxBytes: 4 * 1024 * 1024 },
+  { key: 'nvm', fileName: 'bios.nvm', maxBytes: 16 * 1024 },
+  { key: 'mec', fileName: 'bios.mec', maxBytes: 1024 },
+];
+
+function isUint8Array(value) {
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint8Array]';
+}
+
+export function collectBiosCompanionFiles(bios) {
+  const files = [];
+  if (!bios) {
+    return files;
+  }
+  for (const spec of BIOS_COMPANION_SPECS) {
+    const value = bios[spec.key];
+    if (value === undefined || value === null) {
+      continue;
+    }
+    if (!isUint8Array(value) || value.byteLength < 1 || value.byteLength > spec.maxBytes) {
+      throw Error('PCSX2_BIOS_INVALID');
+    }
+    files.push({ path: `/bios/${spec.fileName}`, bytes: value });
+  }
+  return files;
+}
+
 export function computeSurfaceSize(viewportWidth, viewportHeight, dpr = 1, aspectRatio = DEFAULT_DISPLAY_ASPECT_RATIO) {
   const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.max(1, Math.min(2, dpr)) : 1;
   const safeAspect = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : DEFAULT_DISPLAY_ASPECT_RATIO;
@@ -54,10 +83,10 @@ export async function createRetromPcsx2(options) {
     throw Error('CONTENT_IO_ABI_MISMATCH');
   }
   const biosBytes = options.bios?.bytes;
-  if (!ArrayBuffer.isView(biosBytes) || Object.prototype.toString.call(biosBytes) !== '[object Uint8Array]' ||
-      biosBytes.byteLength < 256 * 1024 || biosBytes.byteLength > 16 * 1024 * 1024) {
+  if (!isUint8Array(biosBytes) || biosBytes.byteLength < 256 * 1024 || biosBytes.byteLength > 16 * 1024 * 1024) {
     throw Error('PCSX2_BIOS_INVALID');
   }
+  const companionBiosFiles = collectBiosCompanionFiles(options.bios);
 
   const jsUrl = assetURL(options.assets, 'pcsx2-wasm.js');
   const wasmUrl = assetURL(options.assets, 'pcsx2-wasm.wasm');
@@ -403,6 +432,9 @@ export async function createRetromPcsx2(options) {
 
     const biosFileName = 'bios.bin';
     module.FS.writeFile(`/bios/${biosFileName}`, biosBytes);
+    for (const extra of companionBiosFiles) {
+      module.FS.writeFile(extra.path, extra.bytes);
+    }
 
     const discPath = `/disc/game.${extension}`;
     module.FS.writeFile(discPath, new Uint8Array(0));
