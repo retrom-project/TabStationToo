@@ -3305,19 +3305,31 @@ namespace VU1Jit
 	bool CompileModule(int vu, u32 pc, const Signature& sig, const ModuleSource& source, CompiledModule* out)
 	{
 		*out = {};
-		const u32 max_blocks = vu ? MODULE_BLOCKS : MODULE_BLOCKS0;
-		const u32 max_instrs = vu ? MODULE_INSTRS : MODULE_INSTRS0;
+		const u32 max_blocks = source.max_blocks ? source.max_blocks : (vu ? MODULE_BLOCKS : MODULE_BLOCKS0);
+		const u32 max_instrs = source.max_instrs ? source.max_instrs : (vu ? MODULE_INSTRS : MODULE_INSTRS0);
+		const auto pages_allowed = [&](u32 bpc, u32 instrs) -> bool {
+			if (!vu || source.allowed_pages == ~u64(0))
+				return true;
+			const u32 size = instrs * 8;
+			const u32 first = bpc >> 8;
+			const u32 last = (bpc + size - 1) >> 8;
+			const u64 mask = ((last == 63) ? ~u64(0) : ((u64(1) << (last + 1)) - 1)) & ~((u64(1) << first) - 1);
+			return (mask & ~source.allowed_pages) == 0;
+		};
 		std::vector<BlockPlan> blocks(1);
 		if (!PlanBlock(vu, pc, sig, &blocks[0]))
 			return false;
 		u32 total = blocks[0].Instrs();
 		for (const auto& [rpc, rsig] : source.roots)
 		{
+			if (vu && !(source.allowed_pages & (u64(1) << (rpc >> 8))))
+				continue;
 			bool have = false;
 			for (const BlockPlan& b : blocks)
 				have |= !b.ds && b.pc == rpc && b.sig == rsig;
 			BlockPlan nb;
-			if (have || blocks.size() >= max_blocks || !PlanBlock(vu, rpc, rsig, &nb) || total + nb.Instrs() > max_instrs)
+			if (have || blocks.size() >= max_blocks || !PlanBlock(vu, rpc, rsig, &nb) || total + nb.Instrs() > max_instrs ||
+				!pages_allowed(nb.pc, nb.Instrs()))
 				continue;
 			total += nb.Instrs();
 			blocks.push_back(std::move(nb));
@@ -3344,6 +3356,8 @@ namespace VU1Jit
 						 x.tpc < VU1_PROGSIZE) :
 					 !CanChain(vu, x))
 				return -1;
+			if (vu && !(source.allowed_pages & (u64(1) << (x.tpc >> 8))))
+				return -1;
 			const u32 ds_target = ds ? x.branchpc : 0;
 			for (size_t i = 0; i < blocks.size(); i++)
 			{
@@ -3361,7 +3375,8 @@ namespace VU1Jit
 			delay_slot.branch = 1;
 			delay_slot.branchpc = ds_target;
 			BlockPlan nb;
-			if (!PlanBlock(vu, x.tpc, x.sig, &nb, ds ? &delay_slot : nullptr) || total + nb.Instrs() > max_instrs)
+			if (!PlanBlock(vu, x.tpc, x.sig, &nb, ds ? &delay_slot : nullptr) || total + nb.Instrs() > max_instrs ||
+				!pages_allowed(nb.pc, nb.Instrs()))
 			{
 				refused.push_back(Key{x.tpc, x.sig, ds, ds_target});
 				return -1;

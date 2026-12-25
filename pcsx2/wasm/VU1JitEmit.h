@@ -130,6 +130,12 @@ namespace VU1Jit
 		void* ctx = nullptr;
 		// More blocks (PC, signature) to start from: merging modules into one.
 		std::vector<std::pair<u32, Signature>> roots;
+		// Bitmask of 256-byte VU1 micro-memory pages that successor/root blocks may occupy.
+		// Keeps resident libraries and frequently-overwritten overlay slots in separate modules.
+		u64 allowed_pages = ~u64(0);
+		// Optional tighter module block/instruction caps (0 = defaults).
+		u32 max_blocks = 0;
+		u32 max_instrs = 0;
 	};
 
 	// Compiles the block at pc for sig and the blocks reachable from it, through static branches, fall-throughs

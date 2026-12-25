@@ -66,6 +66,7 @@ namespace VU0Jit
 			WasmJit::LoadedFunction fn;
 			std::vector<ExitSlot> exits;
 			u32 programs; // its blocks still listed: it is released with the last one
+			u32 mod_idx = 0;
 		};
 
 		// A block of a module, listed per PC: the dispatcher can start the module's function there.
@@ -76,6 +77,7 @@ namespace VU0Jit
 			Module* module;
 			u32 index; // the block's index in the module
 			u32 need; // CompiledModule::Block::last_start: first_need with slices, the last start without
+			u32 prog_idx = 0;
 		};
 
 		static constexpr u32 NUM_PCS = VU0_PROGSIZE / 8;
@@ -147,13 +149,27 @@ namespace VU0Jit
 	void State::Drop(Program* p)
 	{
 		auto& list = m_by_pc[p->pc >> 3];
-		list.erase(std::find(list.begin(), list.end(), p));
+		const auto it = std::find(list.begin(), list.end(), p);
+		if (it != list.end())
+			list.erase(it);
 		Module* m = p->module;
-		m_programs.erase(std::find_if(m_programs.begin(), m_programs.end(), [p](const auto& q) { return q.get() == p; }));
+		const u32 pidx = p->prog_idx;
+		if (pidx + 1 < m_programs.size())
+		{
+			m_programs[pidx] = std::move(m_programs.back());
+			m_programs[pidx]->prog_idx = pidx;
+		}
+		m_programs.pop_back();
 		if (--m->programs == 0)
 		{
 			WasmJit::Unload(&m->fn);
-			m_modules.erase(std::find_if(m_modules.begin(), m_modules.end(), [m](const auto& q) { return q.get() == m; }));
+			const u32 midx = m->mod_idx;
+			if (midx + 1 < m_modules.size())
+			{
+				m_modules[midx] = std::move(m_modules.back());
+				m_modules[midx]->mod_idx = midx;
+			}
+			m_modules.pop_back();
 		}
 		m_epoch++;
 	}
@@ -226,6 +242,7 @@ namespace VU0Jit
 			m_blocks += cm.blocks.size();
 		}
 		Module* raw = m.get();
+		raw->mod_idx = static_cast<u32>(m_modules.size());
 		m_modules.push_back(std::move(m));
 
 		// Every block is an entry for the dispatcher, the module's entry block first (blocks of the module are always
@@ -247,6 +264,7 @@ namespace VU0Jit
 			p->module = raw;
 			p->index = k;
 			p->need = b.last_start;
+			p->prog_idx = static_cast<u32>(m_programs.size());
 			raw->programs++;
 			list.insert(list.begin(), p.get());
 			if (k == 0)
