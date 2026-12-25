@@ -6,6 +6,9 @@
 #include "common/StringUtil.h"
 
 #include "IopDma.h"
+#ifdef ARCH_WASM
+#include "wasm/CodeWrites.h"
+#endif
 
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
@@ -308,6 +311,9 @@ void IOPReadFIFO()
 	{
 		std::memcpy(dev9.dma_iop_ptr + dev9.dma_iop_transfered, dev9.fifo + base, read);
 	}
+#ifdef ARCH_WASM
+	CodeWrites::Note(dev9.dma_iop_ptr + dev9.dma_iop_transfered, read);
+#endif
 
 	dev9.dma_iop_transfered += read;
 	dev9.fifo_bytes_read += read;

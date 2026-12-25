@@ -5822,6 +5822,21 @@ namespace
 					WritebackAll();
 					CallVoid(FnIndex(&intJitBranchTest));
 					CheckPc(resume);
+					if (m_tracked)
+					{
+						// DMA, vsync patches, BIOS hooks, or savestate load inside intJitBranchTest() may have
+						// modified this block's code page without changing cpuRegs.pc: exit to re-check.
+						const u32 page = (Addr(m_host_addr) + (m_region_start - m_page)) >> 12;
+						f.i32_const(0);
+						f.i32_load(static_cast<u32>(reinterpret_cast<uptr>(&CodeWrites::g_gen[page])));
+						f.i32_const(0);
+						f.i32_load(static_cast<u32>(reinterpret_cast<uptr>(m_checked)));
+						f.i32_ne();
+						f.if_();
+						f.i32_const(0);
+						f.return_();
+						f.end();
+					}
 					InvalidateAll();
 					Reconcile(saved_regs);
 				}

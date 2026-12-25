@@ -9,6 +9,7 @@
 #include "cpuinfo.h"
 #endif
 
+#ifndef ARCH_WASM
 static u32 PAUSE_TIME = 0;
 
 static void MultiPause()
@@ -40,8 +41,6 @@ static void MultiPause()
 	__asm__ __volatile__("isb");
 	__asm__ __volatile__("isb");
 	__asm__ __volatile__("isb");
-#elif defined(ARCH_WASM)
-	// Wasm has no spin-wait hint instruction.
 #else
 #error Unknown architecture.
 #endif
@@ -82,9 +81,20 @@ __noinline static void UpdatePauseTime()
 	PAUSE_TIME = pause;
 	DevCon.WriteLn("MultiPause time: %uns", pause);
 }
+#endif // !ARCH_WASM
 
 u32 ShortSpin()
 {
+#ifdef ARCH_WASM
+	// Wasm has no pause instruction and browser clocks can be 5-100us coarse, so avoid the desktop
+	// MeasurePauseTime()/UpdatePauseTime() calibration loop (empty MultiPause() is optimized out,
+	// causing testcnt signed-overflow UB, a 10ms startup stall, and a non-atomic PAUSE_TIME race).
+	// Run a bounded compiler-barrier loop (~500ns) and report 500ns so WaitForWorkWithSpin() spins
+	// ~100 iterations (~50us) cleanly with zero shared mutable state or coarse-timer syscalls.
+	for (int i = 0; i < 256; i++)
+		asm volatile("" ::: "memory");
+	return 500;
+#else
 	u32 inc = PAUSE_TIME;
 	if (inc == 0) [[unlikely]]
 	{
@@ -98,6 +108,7 @@ u32 ShortSpin()
 		MultiPause();
 
 	return time;
+#endif
 }
 
 static u32 GetSpinTime()

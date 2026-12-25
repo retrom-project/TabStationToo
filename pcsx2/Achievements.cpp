@@ -16,6 +16,9 @@
 #include "SaveState.h"
 #include "VMManager.h"
 #include "vtlb.h"
+#ifdef ARCH_WASM
+#include "wasm/CodeWrites.h"
+#endif
 
 #include "common/Assertions.h"
 #include "common/Console.h"
@@ -3970,6 +3973,9 @@ void Achievements::RAIntegration::RACallbackWriteMemory(unsigned int address, un
 
 	u8* ptr = (address < Ps2MemSize::ExposedRam) ? &eeMem->Main[address] : &eeMem->Scratch[address - Ps2MemSize::ExposedRam];
 	std::memcpy(ptr, &value, sizeof(value));
+#ifdef ARCH_WASM
+	CodeWrites::NoteSmall(ptr, sizeof(value));
+#endif
 }
 
 #else
