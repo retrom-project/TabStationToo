@@ -397,7 +397,9 @@ namespace VU0Jit
 	void State::Execute(u32 cycles)
 	{
 		// Settings generated code depends on (VU1JitEmit.cpp): both overflow clamps, the ADDi hack, the memory.
-		if (!EmuConfig.Cpu.Recompiler.vu0Overflow || !EmuConfig.Cpu.Recompiler.vu1Overflow || !m_usable)
+		// VuAddSubHack games (tri-Ace) need exact VU0 ChopZero rounding, which WASM SIMD128 lacks; use InterpVU0.
+		if (!EmuConfig.Cpu.Recompiler.vu0Overflow || !EmuConfig.Cpu.Recompiler.vu1Overflow || !m_usable ||
+			(EmuConfig.Gamefixes.VuAddSubHack && EmuConfig.Cpu.VU0FPCR.GetRoundMode() == FPRoundMode::ChopZero))
 			return CpuIntVU0.Execute(cycles);
 		if (m_key_micro != reinterpret_cast<uptr>(VU0.Micro) || m_key_overflow != EmuConfig.Cpu.Recompiler.vu0Overflow ||
 			m_key_hack != EmuConfig.Gamefixes.VuAddSubHack)

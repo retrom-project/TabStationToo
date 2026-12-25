@@ -2900,7 +2900,11 @@ namespace
 					break;
 			}
 			// vuDouble and VU_MAC_UPDATE as generated here assume the VU0 overflow clamp.
+			// VuAddSubHack games (tri-Ace) need exact VU0 ChopZero rounding, which WASM SIMD128 lacks.
 			if (o.type == C2::Fmac && !CHECK_VU_OVERFLOW(0))
+				o.type = C2::None;
+			if ((o.type == C2::Fmac || o.type == C2::ITOF) && CHECK_VUADDSUBHACK &&
+				EmuConfig.Cpu.FPUFPCR.GetRoundMode() == FPRoundMode::ChopZero)
 				o.type = C2::None;
 			return o;
 		}
