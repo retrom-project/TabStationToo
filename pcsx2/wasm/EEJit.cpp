@@ -233,8 +233,9 @@ namespace
 		SLLV, SRLV, SRAV, DSLLV, DSRLV, DSRAV,
 		// rd = rs op rt.
 		ADDU, SUBU, DADDU, DSUBU, AND, OR, XOR, NOR, SLT, SLTU, MOVZ, MOVN,
-		MULT, MULTU, MFHI, MFLO, MTHI, MTLO, MFSA, MTSA,
-		MFHI1, MFLO1, MTHI1, MTLO1, MTSAB, MTSAH, ADDI, MFC0, MTC0,
+		MULT, MULTU, MULT1, MULTU1, MADD, MADDU, MADD1, MADDU1, DIV, DIVU, DIV1, DIVU1, PLZCW,
+		MFHI, MFLO, MTHI, MTLO, MFSA, MTSA,
+		MFHI1, MFLO1, MTHI1, MTLO1, MTSAB, MTSAH, ADDI, MFC0, MTC0, DI, EI,
 		// MMI ops on whole registers (EmitMmi()), and QFSRV.
 		Mmi, QFSRV,
 		// rt = rs op imm.
@@ -245,7 +246,7 @@ namespace
 		COP2,
 		// COP1 (FPU.cpp).
 		MFC1, MTC1, CFC1, CTC1, ADD_S, SUB_S, MUL_S, ADDA_S, SUBA_S, MULA_S, MADD_S, MSUB_S, MADDA_S, MSUBA_S,
-		ABS_S, NEG_S, MOV_S, MAX_S, MIN_S, C_F, C_EQ, C_LT, C_LE, CVT_S, CVT_W, DIV_S,
+		ABS_S, NEG_S, MOV_S, MAX_S, MIN_S, C_F, C_EQ, C_LT, C_LE, CVT_S, CVT_W, DIV_S, SQRT_S, RSQRT_S,
 		// Branches.
 		J, JAL, JR, JALR, BEQ, BNE, BLEZ, BGTZ, BEQL, BNEL, BLEZL, BGTZL,
 		BLTZ, BGEZ, BLTZL, BGEZL, BLTZAL, BGEZAL, BLTZALL, BGEZALL,
@@ -276,6 +277,10 @@ namespace
 			{MMI::PADDW, MmiDesc::Bin, S::I32x4Add}, {MMI::PSUBW, MmiDesc::Bin, S::I32x4Sub},
 			{MMI::PADDH, MmiDesc::Bin, S::I16x8Add}, {MMI::PSUBH, MmiDesc::Bin, S::I16x8Sub},
 			{MMI::PADDB, MmiDesc::Bin, S::I8x16Add}, {MMI::PSUBB, MmiDesc::Bin, S::I8x16Sub},
+			{MMI::PADDSH, MmiDesc::Bin, S::I16x8AddSatS}, {MMI::PSUBSH, MmiDesc::Bin, S::I16x8SubSatS},
+			{MMI::PADDUH, MmiDesc::Bin, S::I16x8AddSatU}, {MMI::PSUBUH, MmiDesc::Bin, S::I16x8SubSatU},
+			{MMI::PADDSB, MmiDesc::Bin, S::I8x16AddSatS}, {MMI::PSUBSB, MmiDesc::Bin, S::I8x16SubSatS},
+			{MMI::PADDUB, MmiDesc::Bin, S::I8x16AddSatU}, {MMI::PSUBUB, MmiDesc::Bin, S::I8x16SubSatU},
 			{MMI::PCGTW, MmiDesc::Bin, S::I32x4GtS}, {MMI::PCGTH, MmiDesc::Bin, S::I16x8GtS},
 			{MMI::PCGTB, MmiDesc::Bin, S::I8x16GtS}, {MMI::PCEQW, MmiDesc::Bin, S::I32x4Eq},
 			{MMI::PCEQH, MmiDesc::Bin, S::I16x8Eq}, {MMI::PCEQB, MmiDesc::Bin, S::I8x16Eq},
@@ -328,11 +333,15 @@ namespace
 			{DSRAV, Kind::DSRAV},
 			{ADDU, Kind::ADDU}, {SUBU, Kind::SUBU}, {DADDU, Kind::DADDU}, {DSUBU, Kind::DSUBU}, {AND, Kind::AND},
 			{OR, Kind::OR}, {XOR, Kind::XOR}, {NOR, Kind::NOR}, {SLT, Kind::SLT}, {SLTU, Kind::SLTU},
-			{MOVZ, Kind::MOVZ}, {MOVN, Kind::MOVN}, {MULT, Kind::MULT}, {MULTU, Kind::MULTU}, {MFHI, Kind::MFHI},
+			{MOVZ, Kind::MOVZ}, {MOVN, Kind::MOVN}, {MULT, Kind::MULT}, {MULTU, Kind::MULTU},
+			{MULT1, Kind::MULT1}, {MULTU1, Kind::MULTU1}, {MADD, Kind::MADD}, {MADDU, Kind::MADDU},
+			{MADD1, Kind::MADD1}, {MADDU1, Kind::MADDU1}, {DIV, Kind::DIV}, {DIVU, Kind::DIVU},
+			{DIV1, Kind::DIV1}, {DIVU1, Kind::DIVU1}, {MMI::PLZCW, Kind::PLZCW},
+			{MFHI, Kind::MFHI},
 			{MFLO, Kind::MFLO}, {MTHI, Kind::MTHI}, {MTLO, Kind::MTLO}, {MFSA, Kind::MFSA}, {MTSA, Kind::MTSA},
 			{MFHI1, Kind::MFHI1}, {MFLO1, Kind::MFLO1}, {MTHI1, Kind::MTHI1}, {MTLO1, Kind::MTLO1},
 			{MTSAB, Kind::MTSAB}, {MTSAH, Kind::MTSAH}, {ADDI, Kind::ADDI}, {COP0::MFC0, Kind::MFC0},
-			{COP0::MTC0, Kind::MTC0}, {MMI::QFSRV, Kind::QFSRV},
+			{COP0::MTC0, Kind::MTC0}, {COP0::DI, Kind::DI}, {COP0::EI, Kind::EI}, {MMI::QFSRV, Kind::QFSRV},
 			{ADDIU, Kind::ADDIU}, {DADDIU, Kind::DADDIU}, {SLTI, Kind::SLTI}, {SLTIU, Kind::SLTIU},
 			{ANDI, Kind::ANDI}, {ORI, Kind::ORI}, {XORI, Kind::XORI}, {LUI, Kind::LUI},
 			{LB, Kind::LB}, {LBU, Kind::LBU}, {LH, Kind::LH}, {LHU, Kind::LHU}, {LW, Kind::LW}, {LWU, Kind::LWU},
@@ -347,7 +356,8 @@ namespace
 			{COP1::MSUBA_S, Kind::MSUBA_S}, {COP1::ABS_S, Kind::ABS_S}, {COP1::NEG_S, Kind::NEG_S},
 			{COP1::MOV_S, Kind::MOV_S}, {COP1::MAX_S, Kind::MAX_S}, {COP1::MIN_S, Kind::MIN_S}, {COP1::C_F, Kind::C_F},
 			{COP1::C_EQ, Kind::C_EQ}, {COP1::C_LT, Kind::C_LT}, {COP1::C_LE, Kind::C_LE}, {COP1::CVT_S, Kind::CVT_S},
-			{COP1::CVT_W, Kind::CVT_W}, {COP1::DIV_S, Kind::DIV_S},
+			{COP1::CVT_W, Kind::CVT_W}, {COP1::DIV_S, Kind::DIV_S}, {COP1::SQRT_S, Kind::SQRT_S},
+			{COP1::RSQRT_S, Kind::RSQRT_S},
 			{COP1::BC1F, Kind::BC1F}, {COP1::BC1T, Kind::BC1T}, {COP1::BC1FL, Kind::BC1FL}, {COP1::BC1TL, Kind::BC1TL},
 			{SYNC, Kind::Nop}, {PREF, Kind::Nop},
 			{J, Kind::J}, {JAL, Kind::JAL}, {JR, Kind::JR}, {JALR, Kind::JALR}, {BEQ, Kind::BEQ}, {BNE, Kind::BNE},
@@ -380,6 +390,18 @@ namespace
 		// With the EE cache emulated, memory goes through the interpreter's cache model.
 		if (k >= Kind::LB && k <= Kind::SQC2 && CHECK_CACHE)
 			k = Kind::Fallback;
+		// Without EE cache emulation, cache flush/invalidate ops have no observable side effect.
+		if (op.interpret == CACHE && !CHECK_CACHE)
+		{
+			switch ((code >> 16) & 31)
+			{
+				case 0x07: case 0x0c: case 0x14: case 0x16: case 0x18: case 0x1a: case 0x1c:
+					k = Kind::Nop;
+					break;
+				default:
+					break;
+			}
+		}
 		return {&op, k};
 	}
 
@@ -1171,7 +1193,9 @@ namespace
 		site.memo = false;
 		auto fail = [&](int why) {
 			s_spin_why[why]++;
-			site.fails = std::min<u32>(site.fails + 1, 8);
+			// Non-idle loops (never skipped) back off further (65536 iters) so hot delay/copy loops don't thrash C++.
+			const u32 max_fails = site.skips ? 8u : 16u;
+			site.fails = std::min<u32>(site.fails + 1, max_fails);
 			s_spin_wait[index] = 1u << site.fails;
 		};
 
@@ -1730,10 +1754,58 @@ namespace
 			}
 		}
 
+		static const char* FallbackStatName(u32 code, const Decoded& d)
+		{
+			if (d.kind != Kind::COP2)
+				return d.op->Name;
+			const u32 rs = Rs(code);
+			if (rs < 16)
+			{
+				switch (rs)
+				{
+					case 6: return "COP2:CTC2";
+					case 8: return "COP2:BC2";
+					default: return "COP2:OTHER";
+				}
+			}
+			const u32 fn = code & 0x3f;
+			if (fn < 0x3c)
+			{
+				static constexpr const char* kSp1[60] = {
+					"C2:VADDx", "C2:VADDy", "C2:VADDz", "C2:VADDw", "C2:VSUBx", "C2:VSUBy", "C2:VSUBz", "C2:VSUBw",
+					"C2:VMADDx", "C2:VMADDy", "C2:VMADDz", "C2:VMADDw", "C2:VMSUBx", "C2:VMSUBy", "C2:VMSUBz", "C2:VMSUBw",
+					"C2:VMAXx", "C2:VMAXy", "C2:VMAXz", "C2:VMAXw", "C2:VMINIx", "C2:VMINIy", "C2:VMINIz", "C2:VMINIw",
+					"C2:VMULx", "C2:VMULy", "C2:VMULz", "C2:VMULw", "C2:VMULq", "C2:VMAXi", "C2:VMULi", "C2:VMINIi",
+					"C2:VADDq", "C2:VMADDq", "C2:VADDi", "C2:VMADDi", "C2:VSUBq", "C2:VMSUBq", "C2:VSUBi", "C2:VMSUBi",
+					"C2:VADD", "C2:VMADD", "C2:VMUL", "C2:VMAX", "C2:VSUB", "C2:VMSUB", "C2:VOPMSUB", "C2:VMINI",
+					"C2:VIADD", "C2:VISUB", "C2:VIADDI", "C2:UNK", "C2:VIAND", "C2:VIOR", "C2:UNK", "C2:UNK",
+					"C2:VCALLMS", "C2:VCALLMSR", "C2:UNK", "C2:UNK",
+				};
+				return kSp1[fn];
+			}
+			const u32 op2 = (code & 3) | ((code >> 4) & 0x7c);
+			if (op2 < 0x44)
+			{
+				static constexpr const char* kSp2[0x44] = {
+					"C2:VADDAx", "C2:VADDAy", "C2:VADDAz", "C2:VADDAw", "C2:VSUBAx", "C2:VSUBAy", "C2:VSUBAz", "C2:VSUBAw",
+					"C2:VMADDAx", "C2:VMADDAy", "C2:VMADDAz", "C2:VMADDAw", "C2:VMSUBAx", "C2:VMSUBAy", "C2:VMSUBAz", "C2:VMSUBAw",
+					"C2:VITOF0", "C2:VITOF4", "C2:VITOF12", "C2:VITOF15", "C2:VFTOI0", "C2:VFTOI4", "C2:VFTOI12", "C2:VFTOI15",
+					"C2:VMULAx", "C2:VMULAy", "C2:VMULAz", "C2:VMULAw", "C2:VMULAq", "C2:VABS", "C2:VMULAi", "C2:VCLIPw",
+					"C2:VADDAq", "C2:VMADDAq", "C2:VADDAi", "C2:VMADDAi", "C2:VSUBAq", "C2:VMSUBAq", "C2:VSUBAi", "C2:VMSUBAi",
+					"C2:VADDA", "C2:VMADDA", "C2:VMULA", "C2:UNK", "C2:VSUBA", "C2:VMSUBA", "C2:VOPMULA", "C2:VNOP",
+					"C2:VMOVE", "C2:VMR32", "C2:UNK", "C2:UNK", "C2:VLQI", "C2:VSQI", "C2:VLQD", "C2:VSQD",
+					"C2:VDIV", "C2:VSQRT", "C2:VRSQRT", "C2:VWAITQ", "C2:VMTIR", "C2:VMFIR", "C2:VILWR", "C2:VISWR",
+					"C2:VRNEXT", "C2:VRGET", "C2:VRINIT", "C2:VRXOR",
+				};
+				return kSp2[op2];
+			}
+			return "COP2:SP2";
+		}
+
 		void EmitFallback(u32 pc, u32 code, const Decoded& d, bool in_delay_slot)
 		{
 			m_pending += d.op->cycles;
-			CountStat(d.op->Name);
+			CountStat(FallbackStatName(code, d));
 			StorePcCode(pc, code);
 			FlushCycles();
 			WritebackAll();
@@ -1882,22 +1954,231 @@ namespace
 					Set64(rd);
 					break;
 				case Kind::MULT: case Kind::MULTU:
+				case Kind::MULT1: case Kind::MULTU1:
 				{
+					const bool s = d.kind == Kind::MULT || d.kind == Kind::MULT1;
+					const bool p1 = d.kind == Kind::MULT1 || d.kind == Kind::MULTU1;
 					LoadGPR32(rs);
-					if (d.kind == Kind::MULT) f.i64_extend_i32_s(); else f.i64_extend_i32_u();
+					if (s) f.i64_extend_i32_s(); else f.i64_extend_i32_u();
 					LoadGPR32(rt);
-					if (d.kind == Kind::MULT) f.i64_extend_i32_s(); else f.i64_extend_i32_u();
+					if (s) f.i64_extend_i32_s(); else f.i64_extend_i32_u();
 					f.i64_mul();
 					f.local_tee(m_v);
 					f.i64_extend32_s();
-					Set64(kLO);
+					if (p1)
+					{
+						f.local_set(m_k);
+						f.i32_const(0);
+						f.local_get(m_k);
+						f.i64_store(Addr(&cpuRegs.LO.UD[1]));
+						f.i32_const(0);
+						f.local_get(m_v);
+						f.i64_const(32);
+						f.i64_shr_s();
+						f.i64_extend32_s();
+						f.i64_store(Addr(&cpuRegs.HI.UD[1]));
+						if (rd)
+							store64(rd, [&] { f.local_get(m_k); });
+					}
+					else
+					{
+						Set64(kLO);
+						f.local_get(m_v);
+						f.i64_const(32);
+						f.i64_shr_s();
+						f.i64_extend32_s();
+						Set64(kHI);
+						if (rd)
+							store64(rd, [&] { Get64(kLO); });
+					}
+					break;
+				}
+				case Kind::MADD: case Kind::MADDU:
+				case Kind::MADD1: case Kind::MADDU1:
+				{
+					const bool s = d.kind == Kind::MADD || d.kind == Kind::MADD1;
+					const bool p1 = d.kind == Kind::MADD1 || d.kind == Kind::MADDU1;
+					// ((u64)LO.UL[0|2] | ((u64)HI.UL[0|2] << 32)) + rs * rt
+					if (p1)
+					{
+						f.i32_const(0);
+						f.i64_load32_u(Addr(&cpuRegs.LO.UL[2]));
+						f.i32_const(0);
+						f.i64_load32_u(Addr(&cpuRegs.HI.UL[2]));
+					}
+					else
+					{
+						Get64(kLO);
+						f.i64_const(0xffffffffll);
+						f.i64_and();
+						Get64(kHI);
+					}
+					f.i64_const(32);
+					f.i64_shl();
+					f.i64_or();
+					LoadGPR32(rs);
+					if (s) f.i64_extend_i32_s(); else f.i64_extend_i32_u();
+					LoadGPR32(rt);
+					if (s) f.i64_extend_i32_s(); else f.i64_extend_i32_u();
+					f.i64_mul();
+					f.i64_add();
+					f.local_tee(m_v);
+					f.i64_extend32_s();
+					if (p1)
+					{
+						f.local_set(m_k);
+						f.i32_const(0);
+						f.local_get(m_k);
+						f.i64_store(Addr(&cpuRegs.LO.UD[1]));
+						f.i32_const(0);
+						f.local_get(m_v);
+						f.i64_const(32);
+						f.i64_shr_s();
+						f.i64_extend32_s();
+						f.i64_store(Addr(&cpuRegs.HI.UD[1]));
+						if (rd)
+							store64(rd, [&] { f.local_get(m_k); });
+					}
+					else
+					{
+						Set64(kLO);
+						f.local_get(m_v);
+						f.i64_const(32);
+						f.i64_shr_s();
+						f.i64_extend32_s();
+						Set64(kHI);
+						if (rd)
+							store64(rd, [&] { Get64(kLO); });
+					}
+					break;
+				}
+				case Kind::DIV: case Kind::DIVU:
+				case Kind::DIV1: case Kind::DIVU1:
+				{
+					const bool s = d.kind == Kind::DIV || d.kind == Kind::DIV1;
+					const bool p1 = d.kind == Kind::DIV1 || d.kind == Kind::DIVU1;
+					const u32 a = ILocal(0), b = ILocal(1), q = ILocal(2), r = ILocal(3);
+					LoadGPR32(rs);
+					f.local_set(a);
+					LoadGPR32(rt);
+					f.local_tee(b);
+					f.i32_eqz();
+					f.if_();
+					{
+						// Division by zero: LO = (signed && a < 0) ? 1 : -1; HI = (s32)a.
+						if (s)
+						{
+							f.i32_const(1);
+							f.i32_const(-1);
+							f.local_get(a);
+							f.i32_const(0);
+							f.i32_lt_s();
+							f.select();
+						}
+						else
+							f.i32_const(-1);
+						f.local_set(q);
+						f.local_get(a);
+						f.local_set(r);
+					}
+					f.else_();
+					if (s)
+					{
+						// Signed INT32_MIN / -1: LO = 0x80000000, HI = 0 (avoid WASM i32.div_s trap).
+						f.local_get(a);
+						f.i32_const(static_cast<s32>(0x80000000u));
+						f.i32_eq();
+						f.local_get(b);
+						f.i32_const(-1);
+						f.i32_eq();
+						f.i32_and();
+						f.if_();
+						{
+							f.i32_const(static_cast<s32>(0x80000000u));
+							f.local_set(q);
+							f.i32_const(0);
+							f.local_set(r);
+						}
+						f.else_();
+						{
+							f.local_get(a);
+							f.local_get(b);
+							f.i32_div_s();
+							f.local_set(q);
+							f.local_get(a);
+							f.local_get(b);
+							f.i32_rem_s();
+							f.local_set(r);
+						}
+						f.end();
+					}
+					else
+					{
+						f.local_get(a);
+						f.local_get(b);
+						f.i32_div_u();
+						f.local_set(q);
+						f.local_get(a);
+						f.local_get(b);
+						f.i32_rem_u();
+						f.local_set(r);
+					}
+					f.end();
+					if (p1)
+					{
+						f.i32_const(0);
+						f.local_get(q);
+						f.i64_extend_i32_s();
+						f.i64_store(Addr(&cpuRegs.LO.UD[1]));
+						f.i32_const(0);
+						f.local_get(r);
+						f.i64_extend_i32_s();
+						f.i64_store(Addr(&cpuRegs.HI.UD[1]));
+					}
+					else
+					{
+						f.local_get(q);
+						f.i64_extend_i32_s();
+						Set64(kLO);
+						f.local_get(r);
+						f.i64_extend_i32_s();
+						Set64(kHI);
+					}
+					break;
+				}
+				case Kind::PLZCW:
+				{
+					if (dst0(rd)) return;
+					const u32 lo = ILocal(0), hi = ILocal(1);
+					auto clz_sign = [&](u32 dst) {
+						f.local_tee(dst);
+						f.local_get(dst);
+						f.i32_const(31);
+						f.i32_shr_s();
+						f.i32_xor();
+						f.i32_clz();
+						f.i32_const(1);
+						f.i32_sub();
+						f.local_set(dst);
+					};
+					LoadGPR64(rs);
+					f.local_tee(m_v);
+					f.i32_wrap_i64();
+					clz_sign(lo);
 					f.local_get(m_v);
 					f.i64_const(32);
-					f.i64_shr_s();
-					f.i64_extend32_s();
-					Set64(kHI);
-					if (rd)
-						store64(rd, [&] { Get64(kLO); });
+					f.i64_shr_u();
+					f.i32_wrap_i64();
+					clz_sign(hi);
+					store64(rd, [&] {
+						f.local_get(lo);
+						f.i64_extend_i32_u();
+						f.local_get(hi);
+						f.i64_extend_i32_u();
+						f.i64_const(32);
+						f.i64_shl();
+						f.i64_or();
+					});
 					break;
 				}
 				case Kind::MFHI: case Kind::MFLO:
@@ -1961,6 +2242,61 @@ namespace
 						return;
 					}
 					break;
+				case Kind::DI:
+				case Kind::EI:
+				{
+					// COP0::DI/EI (COP0.cpp:666-686): allowed when _EDI (17) || EXL (1) || ERL (2) || KSU (3..4) == 0.
+					const u32 st = Addr(&cpuRegs.CP0.n.Status.val);
+					f.i32_const(0);
+					f.i32_load(st);
+					f.local_tee(m_a);
+					f.i32_const(0x00020006);
+					f.i32_and();
+					f.local_get(m_a);
+					f.i32_const(0x00000018);
+					f.i32_and();
+					f.i32_eqz();
+					f.i32_or();
+					f.if_();
+					{
+						f.i32_const(0);
+						f.local_get(m_a);
+						if (d.kind == Kind::DI)
+						{
+							f.i32_const(static_cast<s32>(~0x00010000u));
+							f.i32_and();
+						}
+						else
+						{
+							f.i32_const(0x00010000);
+							f.i32_or();
+						}
+						f.i32_store(st);
+						if (d.kind == Kind::EI)
+						{
+							// cpuSetNextEventDelta(4): if ((s32)(nextEventCycle - cycle) > 4) nextEventCycle = cycle + 4
+							f.i32_const(0);
+							f.i64_load(Addr(&cpuRegs.cycle));
+							f.local_set(m_v);
+							f.i32_const(0);
+							f.i64_load(Addr(&cpuRegs.nextEventCycle));
+							f.local_get(m_v);
+							f.i64_sub();
+							f.i32_wrap_i64();
+							f.i32_const(4);
+							f.i32_gt_s();
+							f.if_();
+							f.i32_const(0);
+							f.local_get(m_v);
+							f.i64_const(4);
+							f.i64_add();
+							f.i64_store(Addr(&cpuRegs.nextEventCycle));
+							f.end();
+						}
+					}
+					f.end();
+					break;
+				}
 				case Kind::Mmi:
 					EmitMmi(code, *MmiOp(d.op->interpret));
 					break;
@@ -2020,6 +2356,7 @@ namespace
 				case Kind::MSUB_S: case Kind::MADDA_S: case Kind::MSUBA_S: case Kind::ABS_S: case Kind::NEG_S:
 				case Kind::MOV_S: case Kind::MAX_S: case Kind::MIN_S: case Kind::C_F: case Kind::C_EQ: case Kind::C_LT:
 				case Kind::C_LE: case Kind::CVT_S: case Kind::CVT_W: case Kind::DIV_S:
+				case Kind::SQRT_S: case Kind::RSQRT_S:
 					EmitFpu(code, d.kind);
 					break;
 
@@ -2505,6 +2842,117 @@ namespace
 					f.end();
 					return;
 				}
+				case Kind::SQRT_S:
+				{
+					// COP1::SQRT_S (FPU.cpp:359-369)
+					const u32 tv = ILocal(2);
+					Fcr31AndOr(~(0x00020000u | 0x00010000u), 0); // clear I | D
+					f.i32_const(0);
+					f.i32_load(FPR(ft));
+					f.local_tee(tv);
+					f.i32_const(0x7f800000);
+					f.i32_and();
+					f.i32_eqz();
+					f.if_();
+					{
+						f.i32_const(0);
+						f.local_get(tv);
+						f.i32_const(static_cast<s32>(0x80000000u));
+						f.i32_and();
+						f.i32_store(FPR(fd));
+					}
+					f.else_();
+					{
+						f.local_get(tv);
+						f.i32_const(0);
+						f.i32_lt_s();
+						f.if_();
+						Fcr31AndOr(0xffffffffu, 0x00020000 | 0x00000040); // I | SI
+						f.end();
+						f.i32_const(0);
+						f.local_get(tv);
+						FpuDouble();
+						f.f32_abs();
+						f.f32_sqrt();
+						f.f32_store(FPR(fd));
+					}
+					f.end();
+					return;
+				}
+				case Kind::RSQRT_S:
+				{
+					// COP1::RSQRT_S (FPU.cpp:339-357)
+					const u32 sv = ILocal(2), tv = ILocal(3);
+					Fcr31AndOr(~(0x00020000u | 0x00010000u), 0); // clear D | I
+					f.i32_const(0);
+					f.i32_load(FPR(fs));
+					f.local_set(sv);
+					f.i32_const(0);
+					f.i32_load(FPR(ft));
+					f.local_tee(tv);
+					f.i32_const(0x7f800000);
+					f.i32_and();
+					f.i32_eqz();
+					f.if_();
+					{
+						Fcr31AndOr(0xffffffffu, 0x00010000 | 0x00000020); // D | SD
+						f.i32_const(0);
+						f.local_get(tv);
+						f.i32_const(static_cast<s32>(0x80000000u));
+						f.i32_and();
+						f.i32_const(0x7f7fffff);
+						f.i32_or();
+						f.i32_store(FPR(fd));
+					}
+					f.else_();
+					{
+						f.local_get(tv);
+						f.i32_const(0);
+						f.i32_lt_s();
+						f.if_();
+						Fcr31AndOr(0xffffffffu, 0x00020000 | 0x00000040); // I | SI
+						f.end();
+						f.local_get(sv);
+						FpuDouble();
+						f.local_get(tv);
+						FpuDouble();
+						f.f32_abs();
+						f.f32_sqrt();
+						f.f32_div();
+						f.i32_reinterpret_f32();
+						f.local_set(sv);
+						// checkOverflow(0) / checkUnderflow(0)
+						f.i32_const(0);
+						f.local_get(sv);
+						f.i32_const(static_cast<s32>(0x80000000u));
+						f.i32_and();
+						f.local_tee(tv);
+						f.i32_const(0x7f7fffff);
+						f.i32_or();
+						f.local_get(tv);
+						f.local_get(sv);
+						f.local_get(sv);
+						f.i32_const(0x7f800000);
+						f.i32_and();
+						f.i32_eqz();
+						f.local_get(sv);
+						f.i32_const(0x007fffff);
+						f.i32_and();
+						f.i32_const(0);
+						f.i32_ne();
+						f.i32_and();
+						f.select();
+						f.local_get(sv);
+						f.i32_const(0x7fffffff);
+						f.i32_and();
+						f.i32_const(0x7f800000);
+						f.i32_eq();
+						f.select();
+						f.i32_store(FPR(fd));
+					}
+					f.end();
+					return;
+				}
 				case Kind::MADD_S: case Kind::MSUB_S:
 				{
 					// temp = fpuDouble(fs) * fpuDouble(ft); fd = fpuDouble(ACC) +- fpuDouble(temp)
@@ -2689,35 +3137,28 @@ namespace
 		{
 			using S = WasmJit::Simd;
 			Function& f = m_fn;
-			const u32 e = VLocal(6), sgn = VLocal(7);
+			const u32 a = VLocal(6);
 			f.local_get(v);
-			Splat(EXP);
+			Splat(0x7fffffffu);
 			SimdOp(S::V128And);
-			f.local_set(e);
+			f.local_tee(a);
+			Splat(0x7f7fffffu);
+			SimdOp(S::I32x4MinS);
+			f.local_get(a);
+			Splat(0x007fffffu);
+			SimdOp(S::I32x4GtS);
+			SimdOp(S::V128And);
 			f.local_get(v);
 			Splat(SIGN);
 			SimdOp(S::V128And);
-			f.local_tee(sgn);
-			Splat(0x7f7fffffu);
 			SimdOp(S::V128Or);
-			f.local_get(v);
-			f.local_get(e);
-			Splat(EXP);
-			SimdOp(S::I32x4Eq);
-			SimdOp(S::V128Bitselect);
-			f.local_set(v);
-			f.local_get(sgn);
-			f.local_get(v);
-			f.local_get(e);
-			Splat(0);
-			SimdOp(S::I32x4Eq);
-			SimdOp(S::V128Bitselect);
 			f.local_set(v);
 		}
 
 		// VU0.macflag and VU0.statusflag from the raw result in local r (VU_MAC_UPDATE, VU_MACx_CLEAR,
-		// VU_STAT_UPDATE), then SYNCMSFLAGS().
-		void Flags(u32 r, u32 dest)
+		// VU_STAT_UPDATE), then SYNCMSFLAGS(). When keep_w is true (VOPMULA/VOPMSUB), the W bits of
+		// VU0.macflag are preserved and statusflag is computed from all four nibbles of the updated macflag.
+		void Flags(u32 r, u32 dest, bool keep_w = false)
 		{
 			using S = WasmJit::Simd;
 			Function& f = m_fn;
@@ -2771,10 +3212,10 @@ namespace
 			SimdOp(S::I16x8NarrowI32x4S);
 			SimdOp(S::I8x16NarrowI16x8S); // bytes: zero xyzw, sign xyzw, underflow xyzw, overflow xyzw
 			f.local_set(n);
-			// macflag = (macflag & ~0xffff) | mac; VI[MAC] = macflag
+			// macflag = (macflag & keep_mask) | mac; VI[MAC] = macflag
 			f.i32_const(0);
 			Ld32(Addr(&VU0.macflag));
-			f.i32_const(static_cast<s32>(0xffff0000u));
+			f.i32_const(static_cast<s32>(keep_w ? 0xffff1111u : 0xffff0000u));
 			f.i32_and();
 			f.local_get(n);
 			f.local_get(n);
@@ -2788,11 +3229,36 @@ namespace
 			f.local_get(m_t);
 			f.i32_store(Addr(&VU0.VI[REG_MAC_FLAG].UL));
 			// statusflag = one bit per group; VI[STATUS] = (VI[STATUS] & 0xfc0) | sf | (sf << 6)
-			f.local_get(n);
-			Splat(0);
-			SimdOp(S::I32x4Ne);
-			SimdOp(S::I32x4Bitmask);
-			f.local_set(m_t);
+			if (keep_w)
+			{
+				const u32 mc = ILocal(0);
+				f.local_get(m_t);
+				f.local_set(mc);
+				f.i32_const(0);
+				for (u32 g = 0; g < 4; g++)
+				{
+					f.local_get(mc);
+					f.i32_const(0xF << (g * 4));
+					f.i32_and();
+					f.i32_const(0);
+					f.i32_ne();
+					if (g)
+					{
+						f.i32_const(static_cast<s32>(g));
+						f.i32_shl();
+					}
+					f.i32_or();
+				}
+				f.local_set(m_t);
+			}
+			else
+			{
+				f.local_get(n);
+				Splat(0);
+				SimdOp(S::I32x4Ne);
+				SimdOp(S::I32x4Bitmask);
+				f.local_set(m_t);
+			}
 			f.i32_const(0);
 			f.local_get(m_t);
 			f.i32_store(Addr(&VU0.statusflag));
@@ -2816,7 +3282,12 @@ namespace
 			m_fn.i32_store(Addr(&VU0.code));
 		}
 
-		enum class C2 { None, Fmac, QMFC2, QMTC2, CFC2, CTC2, NOP, MOVE, MR32, ABS, ITOF, FTOI };
+		enum class C2
+		{
+			None, Fmac, QMFC2, QMTC2, CFC2, CTC2, NOP, MOVE, MR32, ABS, ITOF, FTOI,
+			MaxMin, Opmul, Clip, Div, Sqrt, Rsqrt, WaitQ, Mfir,
+			RNext, RGet, RInit, RXor, VuMem
+		};
 		enum FK { FADD, FSUB, FMUL, FMADD, FMSUB };
 		struct Cop2Op
 		{
@@ -2824,7 +3295,7 @@ namespace
 			FK k = FADD;
 			int bc = -1; // 0-3 lane of ft, 4 I, 5 Q, -1 vector
 			bool acc = false;
-			u32 sub = 0; // ITOF/FTOI: 0, 4, 12, 15
+			u32 sub = 0; // ITOF/FTOI: 0, 4, 12, 15; MaxMin: 1=MAX, 0=MINI
 		};
 
 		// The COP2 instructions generated code runs (with VU0 idle).
@@ -2858,6 +3329,13 @@ namespace
 				fmac(kinds[op >> 2], static_cast<int>(op & 3));
 				return o;
 			}
+			if (!sp2 && op >= 0x10 && op <= 0x17)
+			{
+				o.type = C2::MaxMin;
+				o.sub = (op < 0x14) ? 1 : 0;
+				o.bc = static_cast<int>(op & 3);
+				return o;
+			}
 			if (op >= 0x18 && op <= 0x1b)
 			{
 				fmac(FMUL, static_cast<int>(op & 3));
@@ -2866,7 +3344,27 @@ namespace
 			switch (op)
 			{
 				case 0x1c: fmac(FMUL, 5); break;
+				case 0x1d:
+					if (sp2)
+						o.type = C2::ABS;
+					else
+					{
+						o.type = C2::MaxMin;
+						o.sub = 1;
+						o.bc = 4;
+					}
+					break;
 				case 0x1e: fmac(FMUL, 4); break;
+				case 0x1f:
+					if (sp2)
+						o.type = C2::Clip;
+					else
+					{
+						o.type = C2::MaxMin;
+						o.sub = 0;
+						o.bc = 4;
+					}
+					break;
 				case 0x20: fmac(FADD, 5); break;
 				case 0x21: fmac(FMADD, 5); break;
 				case 0x22:
@@ -2882,17 +3380,49 @@ namespace
 				case 0x28: fmac(FADD, -1); break;
 				case 0x29: fmac(FMADD, -1); break;
 				case 0x2a: fmac(FMUL, -1); break;
+				case 0x2b:
+					if (!sp2)
+					{
+						o.type = C2::MaxMin;
+						o.sub = 1;
+						o.bc = -1;
+					}
+					break;
 				case 0x2c: fmac(FSUB, -1); break;
 				case 0x2d: fmac(FMSUB, -1); break;
+				case 0x2e:
+					o.type = C2::Opmul; // sp2 -> VOPMULA, !sp2 -> VOPMSUB
+					break;
+				case 0x2f:
+					if (sp2)
+						o.type = C2::NOP;
+					else
+					{
+						o.type = C2::MaxMin;
+						o.sub = 0;
+						o.bc = -1;
+					}
+					break;
 				default:
 					if (!sp2)
 						break;
 					switch (op)
 					{
-						case 0x2f: o.type = C2::NOP; break;
 						case 0x30: o.type = C2::MOVE; break;
 						case 0x31: o.type = C2::MR32; break;
-						case 0x1d: o.type = C2::ABS; break;
+						case 0x34: case 0x35: case 0x36: case 0x37:
+							o.type = C2::VuMem;
+							o.sub = op - 0x34; // 0=LQI, 1=SQI, 2=LQD, 3=SQD
+							break;
+						case 0x38: o.type = C2::Div; break;
+						case 0x39: o.type = C2::Sqrt; break;
+						case 0x3a: o.type = C2::Rsqrt; break;
+						case 0x3b: o.type = C2::WaitQ; break;
+						case 0x3d: o.type = C2::Mfir; break;
+						case 0x40: o.type = C2::RNext; break;
+						case 0x41: o.type = C2::RGet; break;
+						case 0x42: o.type = C2::RInit; break;
+						case 0x43: o.type = C2::RXor; break;
 						case 0x10: case 0x11: case 0x12: case 0x13: o.type = C2::ITOF; o.sub = offs[op & 3]; break;
 						case 0x14: case 0x15: case 0x16: case 0x17: o.type = C2::FTOI; o.sub = offs[op & 3]; break;
 						default: break;
@@ -2901,9 +3431,11 @@ namespace
 			}
 			// vuDouble and VU_MAC_UPDATE as generated here assume the VU0 overflow clamp.
 			// VuAddSubHack games (tri-Ace) need exact VU0 ChopZero rounding, which WASM SIMD128 lacks.
-			if (o.type == C2::Fmac && !CHECK_VU_OVERFLOW(0))
+			const bool fp_clamped = o.type == C2::Fmac || o.type == C2::Opmul || o.type == C2::Div ||
+									o.type == C2::Sqrt || o.type == C2::Rsqrt;
+			if (fp_clamped && !CHECK_VU_OVERFLOW(0))
 				o.type = C2::None;
-			if ((o.type == C2::Fmac || o.type == C2::ITOF) && CHECK_VUADDSUBHACK &&
+			if ((fp_clamped || o.type == C2::ITOF) && CHECK_VUADDSUBHACK &&
 				EmuConfig.Cpu.FPUFPCR.GetRoundMode() == FPRoundMode::ChopZero)
 				o.type = C2::None;
 			return o;
@@ -2976,8 +3508,494 @@ namespace
 					f.i32_store(Addr(&VU0.VI[fs].UL));
 					return;
 				case C2::NOP:
+				case C2::WaitQ:
 					StoreVU0Code(code);
 					return;
+				case C2::Mfir:
+					StoreVU0Code(code);
+					if (ft == 0)
+						return;
+					f.i32_const(0);
+					f.i32_load16_s(Addr(&VU0.VI[fs & 15].US[0]));
+					SimdOp(S::I32x4Splat);
+					f.local_set(VLocal(1));
+					StoreMerged(Addr(&VU0.VF[ft]), VLocal(1), dest);
+					return;
+				case C2::RInit:
+				case C2::RXor:
+				{
+					// _vuRINIT / _vuRXOR (VUops.cpp:1477-1508)
+					StoreVU0Code(code);
+					const u32 fsf = (code >> 21) & 3;
+					f.i32_const(0);
+					Ld32(Addr(&VU0.VF[fs].UL[fsf]));
+					if (o.type == C2::RXor)
+					{
+						Ld32(Addr(&VU0.VI[REG_R].UL));
+						f.i32_xor();
+					}
+					f.i32_const(0x007fffff);
+					f.i32_and();
+					f.i32_const(0x3f800000);
+					f.i32_or();
+					f.i32_store(Addr(&VU0.VI[REG_R].UL));
+					return;
+				}
+				case C2::RGet:
+				case C2::RNext:
+				{
+					// _vuRGET / _vuRNEXT (VUops.cpp:1467-1503)
+					StoreVU0Code(code);
+					if (ft == 0)
+						return;
+					if (o.type == C2::RNext)
+					{
+						const u32 r = ILocal(0);
+						Ld32(Addr(&VU0.VI[REG_R].UL));
+						f.local_tee(r);
+						f.i32_const(1);
+						f.i32_shl();
+						f.local_get(r);
+						f.i32_const(4);
+						f.i32_shr_u();
+						f.local_get(r);
+						f.i32_const(22);
+						f.i32_shr_u();
+						f.i32_xor();
+						f.i32_const(1);
+						f.i32_and();
+						f.i32_xor();
+						f.i32_const(0x007fffff);
+						f.i32_and();
+						f.i32_const(0x3f800000);
+						f.i32_or();
+						f.local_set(r);
+						f.i32_const(0);
+						f.local_get(r);
+						f.i32_store(Addr(&VU0.VI[REG_R].UL));
+						f.local_get(r);
+					}
+					else
+					{
+						Ld32(Addr(&VU0.VI[REG_R].UL));
+					}
+					SimdOp(S::I32x4Splat);
+					f.local_set(VLocal(1));
+					StoreMerged(Addr(&VU0.VF[ft]), VLocal(1), dest);
+					return;
+				}
+				case C2::VuMem:
+				{
+					// VLQI (0), VSQI (1), VLQD (2), VSQD (3) (VUops.cpp:1326-1392)
+					const bool is_store = (o.sub == 1 || o.sub == 3);
+					const bool is_dec = (o.sub == 2 || o.sub == 3);
+					const u32 ireg = is_store ? (ft & 15) : (fs & 15);
+					const bool do_incdec = (o.sub == 0) ? (fs != 0) : (o.sub == 2) ? (ireg != 0) : (ft != 0);
+					const u32 vi = ILocal(0), addr = ILocal(1), ptr = ILocal(2);
+					// Compute effective address before mutating any state so 0x4000 VU1 mapping falls back cleanly.
+					f.i32_const(0);
+					f.i32_load16_u(Addr(&VU0.VI[ireg].US[0]));
+					f.local_tee(vi);
+					if (is_dec && do_incdec)
+					{
+						f.i32_const(1);
+						f.i32_sub();
+						f.i32_const(0xffff);
+						f.i32_and();
+					}
+					f.i32_const(4);
+					f.i32_shl();
+					f.local_set(addr);
+					if (is_store || ft != 0)
+					{
+						f.local_get(addr);
+						f.i32_const(0x4000);
+						f.i32_and();
+						f.br_if(0); // slow path: VU1 regs mapped at 0x4000 (needs WaitVU)
+					}
+					StoreVU0Code(code);
+					// _vuBackupVI(VU0, ireg) (VUops.cpp:498-512)
+					f.i32_const(0);
+					f.i32_load8_u(Addr(&VU0.VIBackupCycles));
+					f.i32_const(0);
+					f.i32_ne();
+					Ld32(Addr(&VU0.VIRegNumber));
+					f.i32_const(static_cast<s32>(ireg));
+					f.i32_eq();
+					f.i32_and();
+					f.if_();
+					{
+						f.i32_const(0);
+						f.i32_const(2);
+						f.i32_store8(Addr(&VU0.VIBackupCycles));
+					}
+					f.else_();
+					{
+						f.i32_const(0);
+						f.i32_const(2);
+						f.i32_store8(Addr(&VU0.VIBackupCycles));
+						f.i32_const(0);
+						f.i32_const(static_cast<s32>(ireg));
+						f.i32_store(Addr(&VU0.VIRegNumber));
+						f.i32_const(0);
+						f.local_get(vi);
+						f.i32_store(Addr(&VU0.VIOldValue));
+					}
+					f.end();
+					// Pre-decrement writes VI before access; post-increment writes after.
+					if (is_dec && do_incdec)
+					{
+						f.i32_const(0);
+						f.local_get(vi);
+						f.i32_const(1);
+						f.i32_sub();
+						f.i32_store16(Addr(&VU0.VI[ireg].US[0]));
+					}
+					if ((is_store || ft != 0) && (dest & 0xf) != 0)
+					{
+						Ld32(Addr(&VU0.Mem));
+						f.local_get(addr);
+						f.i32_const(0xff0);
+						f.i32_and();
+						f.i32_add();
+						f.local_set(ptr);
+						if (!is_store)
+						{
+							f.local_get(ptr);
+							f.v128_load(0);
+							f.local_set(VLocal(1));
+							StoreMerged(Addr(&VU0.VF[ft]), VLocal(1), dest);
+						}
+						else
+						{
+							f.local_get(ptr);
+							LdV(Addr(&VU0.VF[fs]));
+							if ((dest & 0xf) != 0xf)
+							{
+								f.local_get(ptr);
+								f.v128_load(0);
+								DestConst(dest);
+								SimdOp(S::V128Bitselect);
+							}
+							f.v128_store(0);
+						}
+					}
+					if (!is_dec && do_incdec)
+					{
+						f.i32_const(0);
+						f.local_get(vi);
+						f.i32_const(1);
+						f.i32_add();
+						f.i32_store16(Addr(&VU0.VI[ireg].US[0]));
+					}
+					return;
+				}
+				case C2::MaxMin:
+				{
+					StoreVU0Code(code);
+					if (fd == 0)
+						return;
+					const bool max = o.sub != 0;
+					const u32 a = VLocal(0), b = VLocal(1), r = VLocal(3);
+					LdV(Addr(&VU0.VF[fs]));
+					f.local_set(a);
+					if (o.bc < 0)
+						LdV(Addr(&VU0.VF[ft]));
+					else
+					{
+						f.i32_const(0);
+						f.simd_mem(S::V128Load32Splat,
+							(o.bc < 4) ? Addr(&VU0.VF[ft].UL[o.bc]) : Addr(&VU0.VI[REG_I].UL), 2);
+					}
+					f.local_set(b);
+					f.local_get(a);
+					f.local_get(b);
+					SimdOp(max ? S::I32x4MinS : S::I32x4MaxS);
+					f.local_get(a);
+					f.local_get(b);
+					SimdOp(max ? S::I32x4MaxS : S::I32x4MinS);
+					f.local_get(a);
+					f.local_get(b);
+					SimdOp(S::V128And);
+					f.i32_const(31);
+					SimdOp(S::I32x4ShrS);
+					SimdOp(S::V128Bitselect);
+					f.local_set(r);
+					StoreMerged(Addr(&VU0.VF[fd]), r, dest);
+					return;
+				}
+				case C2::Opmul:
+				{
+					// VOPMULA (o.acc) / VOPMSUB (!o.acc) (VUops.cpp:949-990)
+					StoreVU0Code(code);
+					const bool sub = !o.acc;
+					const u32 a = VLocal(0), b = VLocal(1), c = VLocal(2), r = VLocal(3);
+					static constexpr u8 yzx[16] = {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15};
+					static constexpr u8 zxy[16] = {8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15};
+					LdV(Addr(&VU0.VF[fs]));
+					f.local_set(a);
+					Clamp(a);
+					LdV(Addr(&VU0.VF[ft]));
+					f.local_set(b);
+					Clamp(b);
+					if (sub)
+					{
+						LdV(Addr(&VU0.ACC));
+						f.local_set(c);
+						Clamp(c);
+						f.local_get(c);
+					}
+					f.local_get(a);
+					f.local_get(a);
+					f.shuffle(yzx);
+					f.local_get(b);
+					f.local_get(b);
+					f.shuffle(zxy);
+					SimdOp(S::F32x4Mul);
+					if (sub)
+						SimdOp(S::F32x4Sub);
+					f.local_set(r);
+					Flags(r, 0xE, /*keep_w=*/true);
+					if (!sub || fd != 0)
+					{
+						Clamp(r);
+						StoreMerged(sub ? Addr(&VU0.VF[fd]) : Addr(&VU0.ACC), r, 0xE);
+					}
+					return;
+				}
+				case C2::Clip:
+				{
+					// VCLIPw (VUops.cpp:1054-1070) + SYNCCLIPFLAG()
+					StoreVU0Code(code);
+					const u32 w = ILocal(0), pm = ILocal(1), nm = ILocal(2), fsv = VLocal(0);
+					Ld32(Addr(&VU0.VF[ft].UL[3]));
+					f.local_tee(w);
+					f.i32_const(0x7fffffff);
+					f.i32_and();
+					f.i32_const(0x007fffff);
+					f.local_get(w);
+					f.i32_const(static_cast<s32>(EXP));
+					f.i32_and();
+					f.select();
+					SimdOp(S::I32x4Splat);
+					f.local_set(VLocal(1));
+					LdV(Addr(&VU0.VF[fs]));
+					f.local_tee(fsv);
+					f.local_get(VLocal(1));
+					SimdOp(S::I32x4GtS);
+					SimdOp(S::I32x4Bitmask);
+					f.local_set(pm);
+					f.local_get(fsv);
+					Splat(SIGN);
+					SimdOp(S::V128Xor);
+					f.local_get(VLocal(1));
+					SimdOp(S::I32x4GtS);
+					SimdOp(S::I32x4Bitmask);
+					f.local_set(nm);
+					Ld32(Addr(&VU0.clipflag));
+					f.i32_const(6);
+					f.i32_shl();
+					for (u32 lane = 0; lane < 3; lane++)
+					{
+						f.local_get(pm);
+						f.i32_const(1 << lane);
+						f.i32_and();
+						if (lane)
+						{
+							f.i32_const(static_cast<s32>(lane));
+							f.i32_shl();
+						}
+						f.i32_or();
+						f.local_get(nm);
+						f.i32_const(1 << lane);
+						f.i32_and();
+						f.i32_const(static_cast<s32>(lane + 1));
+						f.i32_shl();
+						f.i32_or();
+					}
+					f.i32_const(0xFFFFFF);
+					f.i32_and();
+					f.local_set(w);
+					f.i32_const(0);
+					f.local_get(w);
+					f.i32_store(Addr(&VU0.clipflag));
+					f.i32_const(0);
+					f.local_get(w);
+					f.i32_store(Addr(&VU0.VI[REG_CLIP_FLAG].UL));
+					return;
+				}
+				case C2::Div:
+				case C2::Sqrt:
+				case C2::Rsqrt:
+				{
+					// VDIV / VSQRT / VRSQRT (VUops.cpp:1076-1170) + SYNCFDIV()
+					StoreVU0Code(code);
+					const u32 fsf = (code >> 21) & 3, ftf = (code >> 23) & 3;
+					const u32 sv = ILocal(2), tv = ILocal(3);
+					if (!m_t_ok)
+					{
+						m_t = f.local(ValType::I32);
+						m_t_ok = true;
+					}
+					// m_t holds VU0.statusflag with bits 4..5 cleared
+					Ld32(Addr(&VU0.statusflag));
+					f.i32_const(~0x30);
+					f.i32_and();
+					f.local_set(m_t);
+					Ld32(Addr(&VU0.VF[ft].UL[ftf]));
+					f.local_set(tv);
+					if (o.type == C2::Sqrt)
+					{
+						// if (vuDouble(tv) < 0.0f) statusflag |= 0x10;
+						f.local_get(tv);
+						FpuDouble();
+						f.f32_const(0.0f);
+						f.f32_lt();
+						f.if_();
+						f.local_get(m_t);
+						f.i32_const(0x10);
+						f.i32_or();
+						f.local_set(m_t);
+						f.end();
+						// q = vuDouble(sqrtf(fabsf(vuDouble(tv))))
+						f.local_get(tv);
+						FpuDouble();
+						f.f32_abs();
+						f.f32_sqrt();
+						f.i32_reinterpret_f32();
+						FpuDouble();
+						f.i32_reinterpret_f32();
+						f.local_set(sv);
+					}
+					else
+					{
+						Ld32(Addr(&VU0.VF[fs].UL[fsf]));
+						f.local_set(sv);
+						// Check ft == 0.0 (exp == 0 after vuDouble)
+						f.local_get(tv);
+						f.i32_const(static_cast<s32>(EXP));
+						f.i32_and();
+						f.i32_eqz();
+						f.if_();
+						{
+							if (o.type == C2::Div)
+							{
+								// fs == 0 ? 0x10 : 0x20
+								f.local_get(m_t);
+								f.i32_const(0x10);
+								f.i32_const(0x20);
+								f.local_get(sv);
+								f.i32_const(static_cast<s32>(EXP));
+								f.i32_and();
+								f.i32_eqz();
+								f.select();
+								f.i32_or();
+								f.local_set(m_t);
+								// q = ((tv ^ sv) & SIGN) | 0x7f7fffff
+								f.local_get(tv);
+								f.local_get(sv);
+								f.i32_xor();
+								f.i32_const(static_cast<s32>(SIGN));
+								f.i32_and();
+								f.i32_const(0x7f7fffff);
+								f.i32_or();
+								f.local_set(sv);
+							}
+							else // Rsqrt with ft == 0
+							{
+								f.local_get(sv);
+								f.i32_const(static_cast<s32>(EXP));
+								f.i32_and();
+								f.if_(); // fs != 0
+								{
+									f.local_get(m_t);
+									f.i32_const(0x20);
+									f.i32_or();
+									f.local_set(m_t);
+									f.local_get(tv);
+									f.local_get(sv);
+									f.i32_xor();
+									f.i32_const(static_cast<s32>(SIGN));
+									f.i32_and();
+									f.i32_const(0x7f7fffff);
+									f.i32_or();
+									f.local_set(sv);
+								}
+								f.else_(); // fs == 0
+								{
+									f.local_get(m_t);
+									f.i32_const(0x30);
+									f.i32_or();
+									f.local_set(m_t);
+									f.local_get(tv);
+									f.local_get(sv);
+									f.i32_xor();
+									f.i32_const(static_cast<s32>(SIGN));
+									f.i32_and();
+									f.local_set(sv);
+								}
+								f.end();
+							}
+						}
+						f.else_();
+						{
+							if (o.type == C2::Rsqrt)
+							{
+								f.local_get(tv);
+								FpuDouble();
+								f.f32_const(0.0f);
+								f.f32_lt();
+								f.if_();
+								f.local_get(m_t);
+								f.i32_const(0x10);
+								f.i32_or();
+								f.local_set(m_t);
+								f.end();
+							}
+							f.local_get(sv);
+							FpuDouble();
+							f.local_get(tv);
+							FpuDouble();
+							if (o.type == C2::Rsqrt)
+							{
+								f.f32_abs();
+								f.f32_sqrt();
+							}
+							f.f32_div();
+							f.i32_reinterpret_f32();
+							FpuDouble();
+							f.i32_reinterpret_f32();
+							f.local_set(sv);
+						}
+						f.end();
+					}
+					// Store VU0.q, VU0.VI[REG_Q], VU0.statusflag, and SYNCFDIV() into VU0.VI[REG_STATUS_FLAG]
+					f.i32_const(0);
+					f.local_get(sv);
+					f.i32_store(Addr(&VU0.q.UL));
+					f.i32_const(0);
+					f.local_get(sv);
+					f.i32_store(Addr(&VU0.VI[REG_Q].UL));
+					f.i32_const(0);
+					f.local_get(m_t);
+					f.i32_store(Addr(&VU0.statusflag));
+					f.local_get(m_t);
+					f.i32_const(0x30);
+					f.i32_and();
+					f.local_set(sv);
+					f.i32_const(0);
+					Ld32(Addr(&VU0.VI[REG_STATUS_FLAG].UL));
+					f.i32_const(0x3CF);
+					f.i32_and();
+					f.local_get(sv);
+					f.i32_or();
+					f.local_get(sv);
+					f.i32_const(6);
+					f.i32_shl();
+					f.i32_or();
+					f.i32_store(Addr(&VU0.VI[REG_STATUS_FLAG].UL));
+					return;
+				}
 				case C2::MOVE:
 				case C2::MR32:
 				case C2::ABS:

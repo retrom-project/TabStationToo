@@ -86,13 +86,21 @@ namespace WasmJit
 		I8x16Bitmask = 0x64,
 		I8x16NarrowI16x8S = 0x65,
 		I8x16Add = 0x6e,
+		I8x16AddSatS = 0x6f,
+		I8x16AddSatU = 0x70,
 		I8x16Sub = 0x71,
+		I8x16SubSatS = 0x72,
+		I8x16SubSatU = 0x73,
 		I16x8NarrowI32x4S = 0x85,
 		I16x8Shl = 0x8b,
 		I16x8ShrS = 0x8c,
 		I16x8ShrU = 0x8d,
 		I16x8Add = 0x8e,
+		I16x8AddSatS = 0x8f,
+		I16x8AddSatU = 0x90,
 		I16x8Sub = 0x91,
+		I16x8SubSatS = 0x92,
+		I16x8SubSatU = 0x93,
 		I16x8MinS = 0x96,
 		I16x8MaxS = 0x98,
 		I32x4AllTrue = 0xa3,
@@ -301,9 +309,14 @@ namespace WasmJit
 		void i64_gt_u() { op(0x56); }
 		void i64_le_u() { op(0x58); }
 		void i64_ge_u() { op(0x5a); }
+		void i32_clz() { op(0x67); }
 		void i32_add() { op(0x6a); }
 		void i32_sub() { op(0x6b); }
 		void i32_mul() { op(0x6c); }
+		void i32_div_s() { op(0x6d); }
+		void i32_div_u() { op(0x6e); }
+		void i32_rem_s() { op(0x6f); }
+		void i32_rem_u() { op(0x70); }
 		void i32_and() { op(0x71); }
 		void i32_or() { op(0x72); }
 		void i32_xor() { op(0x73); }
@@ -322,6 +335,7 @@ namespace WasmJit
 		void f32_le() { op(0x5f); }
 		void i32_trunc_f32_s() { op(0xa8); }
 		void f32_convert_i32_s() { op(0xb2); }
+		void f32_abs() { op(0x8b); }
 		void f32_add() { op(0x92); }
 		void f32_sub() { op(0x93); }
 		void f32_mul() { op(0x94); }
