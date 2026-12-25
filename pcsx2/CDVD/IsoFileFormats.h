@@ -95,7 +95,6 @@ protected:
 
 	s32 m_offset;
 	s32 m_blockofs;
-	s32 m_dataofs;
 	u32 m_blocksize;
 
 	// total number of blocks in the ISO image (including all parts)

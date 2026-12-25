@@ -45,6 +45,8 @@ namespace
 		const u32 bb = std::bit_cast<u32>(b);
 		const s32 ea = static_cast<s32>((ab >> 23) & 0xffu);
 		const s32 eb = static_cast<s32>((bb >> 23) & 0xffu);
+		if (ea == 255 || eb == 255)
+			return a + b;
 		const s32 diff = ea - eb;
 		// For |diff| <= 25, binary64 holds the sum of two binary32 values with zero rounding error.
 		// For |diff| >= 26, the smaller operand is < 0.5 ULP below the larger, so RTZ is exact.
