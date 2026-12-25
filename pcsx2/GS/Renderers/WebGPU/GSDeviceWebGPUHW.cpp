@@ -1563,7 +1563,12 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 	upload_ps_cb();
 
 	// A feedback draw that reads only its own pixel: a compute dispatch instead of a copy and a render pass.
-	if (m_cs_enabled && cfg_rt && draw_rt == cfg_rt && !cfg_ds && !colclip_rt && TryComputeFeedbackDraw(config, cfg_rt))
+	// Allow a bound depth target when depth/stencil are unused and no pending clear would be skipped.
+	const bool cs_ds_ok = !cfg_ds ||
+		(config.depth.ztst == ZTST_ALWAYS && !config.depth.zwe &&
+		 config.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Off &&
+		 cfg_ds->GetState() != GSTexture::State::Cleared);
+	if (m_cs_enabled && cfg_rt && draw_rt == cfg_rt && cs_ds_ok && !colclip_rt && TryComputeFeedbackDraw(config, cfg_rt))
 		return;
 	if (config.require_one_barrier || config.require_full_barrier)
 		m_cs_copied_draws++;

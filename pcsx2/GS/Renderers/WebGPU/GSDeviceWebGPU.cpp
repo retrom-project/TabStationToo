@@ -830,9 +830,9 @@ bool GSDeviceWebGPU::CompileUtilityPipelines()
 		if (key.module < MODULE_COUNT && key.color_format != WGPUTextureFormat_Undefined)
 			keys.push_back(key);
 	}
-	for (u32 i = 0; i < static_cast<u32>(PresentShader::Count); i++)
+	// Compile only PresentShader::COPY eagerly; TV/CRT shaders compile lazily via GetUtilityPipeline().
 	{
-		const char* entry = ShaderEntryPoint(static_cast<PresentShader>(i));
+		const char* entry = ShaderEntryPoint(PresentShader::COPY);
 		keys.push_back(MakeKey(MODULE_PRESENT, entry, m_surface_format));
 		if (m_surface_format != color)
 			keys.push_back(MakeKey(MODULE_PRESENT, entry, color));
