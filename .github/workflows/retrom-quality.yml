@@ -1,0 +1,66 @@
+name: Retrom Core Quality
+
+on:
+  pull_request:
+    branches: [retrom/gd76ba9ff3e94]
+
+permissions:
+  contents: read
+
+env:
+  EMSCRIPTEN_VERSION: "6.0.12"
+  CMAKE_VERSION: "4.4.4"
+  EMSDK_COMMIT: 35ff8a6d150541276abbc6bae512ca90bcfbe220
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Ninja and CMake ${{ env.CMAKE_VERSION }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ninja-build
+          PIPX_BIN_DIR="$HOME/.local/bin" pipx install "cmake==$CMAKE_VERSION"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Restore Emscripten
+        id: emsdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/emsdk
+          key: emsdk-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Emscripten ${{ env.EMSCRIPTEN_VERSION }}
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q ~/emsdk
+          git -C ~/emsdk fetch -q --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK_COMMIT"
+          git -C ~/emsdk checkout -q --detach FETCH_HEAD
+          ~/emsdk/emsdk install "$EMSCRIPTEN_VERSION"
+          ~/emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
+      - name: Restore third-party WASM dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: deps-wasm
+          key: deps-wasm-${{ env.EMSCRIPTEN_VERSION }}-cmake${{ env.CMAKE_VERSION }}-${{ runner.os }}-${{ hashFiles('tools/wasm/build-dependencies-wasm.sh') }}
+      - name: Build third-party WASM dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          source ~/emsdk/emsdk_env.sh >/dev/null
+          tools/wasm/build-dependencies-wasm.sh deps-wasm
+          rm -rf deps-build-wasm
+      - name: Build and test Retrom core candidate
+        env:
+          EMSDK_ROOT: /home/runner/emsdk
+          DEPS_WASM_DIR: ${{ github.workspace }}/deps-wasm
+          CMAKE_BIN: /home/runner/.local/bin/cmake
+        run: |
+          mkdir "$RUNNER_TEMP/pcsx2-candidate"
+          bash .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/pcsx2-candidate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcsx2-core-candidate
+          path: ${{ runner.temp }}/pcsx2-candidate

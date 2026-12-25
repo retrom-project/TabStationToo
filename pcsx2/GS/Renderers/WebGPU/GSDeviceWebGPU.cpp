@@ -530,7 +530,10 @@ WGPUTextureFormat GSDeviceWebGPU::LookupNativeFormat(GSTexture::Format format) c
 		case GSTexture::Format::ColorHDR:
 			return WGPUTextureFormat_RGBA16Float;
 		case GSTexture::Format::ColorClip:
-			return m_has_tier1 ? WGPUTextureFormat_RGBA16Unorm : WGPUTextureFormat_RGBA16Float;
+			// texture-formats-tier1 exposes rgba16unorm as unfilterable-float only, which fails
+			// validation when sampled by utility/TFX float bind groups. rgba16float is core-spec
+			// filterable, blendable, and renderable everywhere.
+			return WGPUTextureFormat_RGBA16Float;
 		case GSTexture::Format::DepthStencil:
 			return m_has_depth32_stencil8 ? WGPUTextureFormat_Depth32FloatStencil8 : WGPUTextureFormat_Depth32Float;
 		case GSTexture::Format::DepthColor:

@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { attachDiscBridge, contentAbi, contractSha256, detectDiscExtension } from './disc-bridge.mjs';
+import {
+  MAX_CHECKPOINT_BYTES,
+  captureCheckpointFiles,
+  createBlankMemoryCard,
+  decodeCheckpoint,
+  encodeCheckpoint,
+  restoreCheckpointFiles,
+} from './checkpoint.mjs';
+import { bindInput } from './input.mjs';
+
+export const RETROM_PCSX2_ABI = 'pcsx2-host-v1';
+export { contentAbi, contractSha256 };
+export const RETROM_PCSX2_CHECKPOINT_MAX_BYTES = MAX_CHECKPOINT_BYTES;
+
+const WEB_STATE_RUNNING = 2;
+const WEB_STATE_STOPPED = 3;
+const WEB_STATE_FAILED = 4;
+
+const FD_SEQ = 0;
+const FD_WIDTH = 1;
+const FD_HEIGHT = 2;
+const FD_PIXELS = 3;
+const FD_WORDS = 5;
+const MAX_FRAME_DIM = 8192;
+const MEMCARD_STATUS_BUSY = 1;
+
+export async function createRetromPcsx2(options) {
+  if (!options || options.content?.abi !== contentAbi || options.content.contractSha256 !== contractSha256 ||
+      options.content.disc?.abi !== contentAbi || options.content.disc.sizeBytes !== options.disc?.sizeBytes ||
+      Object.keys(options.disc ?? {}).sort().join(',') !== 'sha256,sizeBytes' ||
+      !/^[a-f0-9]{64}$/u.test(options.disc.sha256)) {
+    throw Error('CONTENT_IO_ABI_MISMATCH');
+  }
+  const biosBytes = options.bios?.bytes;
+  if (!ArrayBuffer.isView(biosBytes) || Object.prototype.toString.call(biosBytes) !== '[object Uint8Array]' ||
+      biosBytes.byteLength < 256 * 1024 || biosBytes.byteLength > 16 * 1024 * 1024) {
+    throw Error('PCSX2_BIOS_INVALID');
+  }
+
+  const jsUrl = assetURL(options.assets, 'pcsx2-wasm.js');
+  const wasmUrl = assetURL(options.assets, 'pcsx2-wasm.wasm');
+  const dataUrl = assetURL(options.assets, 'pcsx2-wasm.data');
+
+  const win = options.target.ownerDocument.defaultView;
+  if (!win || !win.crossOriginIsolated || typeof SharedArrayBuffer !== 'function') {
+    throw Error('PCSX2_THREADS_UNAVAILABLE');
+  }
+
+  const canvas = options.target.ownerDocument.createElement('canvas');
+  canvas.id = 'pcsx2OutputCanvas';
+  canvas.setAttribute('aria-label', 'PCSX2 PlayStation 2 game');
+  canvas.width = 640;
+  canvas.height = 480;
+  canvas.tabIndex = 0;
+  canvas.style.cssText = 'display:block;width:100%;height:100%;object-fit:contain;outline:none;background:#000;';
+  const ctx2d = canvas.getContext('2d', { alpha: false });
+  if (!ctx2d) {
+    throw Error('PCSX2_CANVAS_UNAVAILABLE');
+  }
+  options.target.append(canvas);
+
+  let stopped = false;
+  let failure = null;
+  let module = null;
+  let scriptEl = null;
+  let discBridge = null;
+  let input = null;
+  let framePort = null;
+  let resizeObserver = null;
+  let rafId = 0;
+  let frameDescPtr = 0;
+  let last2dSeq = 0;
+  let imageData = null;
+  let presentedFrames = 0;
+  let audioCtx = null;
+  let gainNode = null;
+  let audioNode = null;
+  let volume = 1;
+  let paused = false;
+  let memcardStatusPtr = 0;
+  let memcardReqSeq = 0;
+  const reader = options.content.disc;
+
+  const reportFailure = (error) => {
+    if (stopped || failure) {
+      return;
+    }
+    failure = error instanceof Error ? error : Error('PCSX2_RUNTIME_FAILED');
+    options.onFailure?.(failure);
+  };
+
+  const getMemoryBuffer = () => module?.wasmMemory?.buffer ?? module?.HEAPU8?.buffer ?? null;
+
+  const unlockAudio = () => {
+    if (stopped || paused || !audioCtx || audioCtx.state === 'closed') {
+      return;
+    }
+    if (audioCtx.state !== 'running') {
+      void audioCtx.resume().catch(() => {});
+    }
+  };
+
+  const stop = async () => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    input?.stop();
+    input = null;
+    if (rafId) {
+      win.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    if (framePort) {
+      framePort.onmessage = null;
+      framePort.close();
+      framePort = null;
+    }
+    try {
+      module?._pcsx2web_stop?.();
+    } catch { /* Best-effort stop signal. */ }
+    discBridge?.close();
+    discBridge = null;
+    if (module?._pcsx2web_state) {
+      const until = performance.now() + 500;
+      while (performance.now() < until) {
+        const st = module._pcsx2web_state();
+        if (st === WEB_STATE_STOPPED || st === WEB_STATE_FAILED || st === 0) {
+          break;
+        }
+        await sleep(10);
+      }
+    }
+    try {
+      module?.PThread?.terminateAllThreads?.();
+    } catch { /* Workers may already be gone. */ }
+    if (audioNode) {
+      try { audioNode.disconnect(); } catch {}
+      audioNode = null;
+    }
+    if (audioCtx) {
+      await audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+    gainNode = null;
+    scriptEl?.remove();
+    scriptEl = null;
+    canvas.remove();
+  };
+
+  const onFramePort = (port) => {
+    if (stopped) {
+      port.close();
+      return;
+    }
+    framePort = port;
+    port.onmessage = (event) => {
+      const msg = event.data;
+      if (!msg || msg.type !== 'frame') {
+        return;
+      }
+      const bitmap = msg.bitmap;
+      if (!bitmap) {
+        return;
+      }
+      if (stopped) {
+        bitmap.close();
+        return;
+      }
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+      }
+      ctx2d.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      presentedFrames++;
+    };
+  };
+
+  const draw2dLoop = () => {
+    if (stopped) {
+      return;
+    }
+    rafId = win.requestAnimationFrame(draw2dLoop);
+    if (!frameDescPtr) {
+      return;
+    }
+    const buf = getMemoryBuffer();
+    if (!buf || frameDescPtr + FD_WORDS * 4 > buf.byteLength) {
+      return;
+    }
+    const desc = new Uint32Array(buf, frameDescPtr, FD_WORDS);
+    const seq = Atomics.load(desc, FD_SEQ);
+    if (seq === 0 || seq === last2dSeq) {
+      return;
+    }
+    const width = Atomics.load(desc, FD_WIDTH);
+    const height = Atomics.load(desc, FD_HEIGHT);
+    const pixelsPtr = Atomics.load(desc, FD_PIXELS);
+    const byteCount = width * height * 4;
+    if (!width || !height || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM ||
+        !pixelsPtr || pixelsPtr + byteCount > buf.byteLength) {
+      last2dSeq = seq;
+      return;
+    }
+    if (!imageData || imageData.width !== width || imageData.height !== height) {
+      imageData = new win.ImageData(width, height);
+    }
+    imageData.data.set(new Uint8Array(buf, pixelsPtr, byteCount));
+    const afterSeq = Atomics.load(desc, FD_SEQ);
+    if (afterSeq - seq > 1) {
+      return;
+    }
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    ctx2d.putImageData(imageData, 0, 0);
+    last2dSeq = seq;
+    presentedFrames++;
+  };
+
+  const runStateOp = async (save, path) => {
+    if (stopped || failure) {
+      throw failure ?? Error('PCSX2_RUNTIME_EXITED');
+    }
+    const before = module._pcsx2web_state_result() >>> 0;
+    const queued = module.ccall(save ? 'pcsx2web_save_state' : 'pcsx2web_load_state', 'number', ['string'], [path]);
+    if (queued !== 0) {
+      throw Error('PCSX2_STATE_OP_REJECTED');
+    }
+    const until = performance.now() + 60000;
+    while (performance.now() < until) {
+      if (stopped || failure) {
+        throw failure ?? Error('PCSX2_RUNTIME_EXITED');
+      }
+      const after = module._pcsx2web_state_result() >>> 0;
+      if (after !== before) {
+        if ((after & 1) !== 1) {
+          throw Error(save ? 'PCSX2_SAVE_STATE_FAILED' : 'PCSX2_LOAD_STATE_FAILED');
+        }
+        return;
+      }
+      await sleep(15);
+    }
+    throw Error('PCSX2_STATE_OP_TIMEOUT');
+  };
+
+  const setMemcard = async (slot, filename) => {
+    const id = ++memcardReqSeq;
+    const until = performance.now() + 10000;
+    while (performance.now() < until) {
+      if (stopped || failure) {
+        throw failure ?? Error('PCSX2_RUNTIME_EXITED');
+      }
+      const rc = module.ccall('pcsx2web_memcard', 'number', ['number', 'string', 'number'], [slot, filename, id]);
+      if (rc === 0) {
+        return;
+      }
+      if (rc !== 1) {
+        throw Error('PCSX2_MEMCARD_REJECTED');
+      }
+      await sleep(10);
+    }
+    throw Error('PCSX2_MEMCARD_TIMEOUT');
+  };
+
+  const waitMemcardIdle = async () => {
+    if (!memcardStatusPtr) {
+      return;
+    }
+    const until = performance.now() + 5000;
+    while (performance.now() < until) {
+      const buf = getMemoryBuffer();
+      if (!buf || memcardStatusPtr + 12 > buf.byteLength) {
+        return;
+      }
+      const flags = Atomics.load(new Uint32Array(buf, memcardStatusPtr, 3), 0);
+      if ((flags & MEMCARD_STATUS_BUSY) === 0) {
+        return;
+      }
+      await sleep(20);
+    }
+  };
+
+  const setVmPaused = async (targetPaused) => {
+    if (stopped || failure) {
+      throw failure ?? Error('PCSX2_RUNTIME_EXITED');
+    }
+    const want = targetPaused ? 1 : 0;
+    if (module._pcsx2web_is_paused() === want) {
+      return;
+    }
+    if (module._pcsx2web_set_paused(want) !== 0) {
+      throw Error('PCSX2_PAUSE_FAILED');
+    }
+    const until = performance.now() + 15000;
+    while (performance.now() < until) {
+      if (stopped || failure) {
+        throw failure ?? Error('PCSX2_RUNTIME_EXITED');
+      }
+      if (module._pcsx2web_is_paused() === want) {
+        return;
+      }
+      await sleep(10);
+    }
+    throw Error('PCSX2_PAUSE_TIMEOUT');
+  };
+
+  try {
+    if (options.signal?.aborted) {
+      throw Error('PCSX2_RUNTIME_EXITED');
+    }
+
+    const header = new Uint8Array(Math.min(8, options.disc.sizeBytes));
+    await reader.readInto(0, header, options.signal);
+    const extension = detectDiscExtension(header);
+
+    const restored = options.restorePayload ? decodeCheckpoint(options.restorePayload, options.disc.sha256) : null;
+
+    const targetOptions = options.options ?? {};
+    const args = [
+      '-disc-timeout', '0',
+      '-set', 'EmuCore/SavestateCompressionType=0',
+    ];
+    if (targetOptions.renderer === 'software') {
+      args.push('-gpu', '0', '-set', 'EmuCore/GS/Renderer=13');
+    } else if (targetOptions.renderer === 'webgpu') {
+      args.push('-set', 'EmuCore/GS/Renderer=32');
+    }
+    if (targetOptions.upscale === 1 || targetOptions.upscale === 2) {
+      args.push('-set', `EmuCore/GS/upscale_multiplier=${targetOptions.upscale}`);
+    }
+    if (Number.isInteger(targetOptions.eeCycleRate) && targetOptions.eeCycleRate >= -3 && targetOptions.eeCycleRate <= 0) {
+      args.push('-set', `EmuCore/Speedhacks/EECycleRate=${targetOptions.eeCycleRate}`);
+    }
+
+    module = await loadEmscriptenModule(win, {
+      jsUrl,
+      wasmUrl,
+      dataUrl,
+      args,
+      onFramePort,
+      onAbort: () => reportFailure(Error('PCSX2_CORE_ABORTED')),
+      signal: options.signal,
+      onScript: (el) => { scriptEl = el; },
+    });
+
+    if (stopped || options.signal?.aborted) {
+      throw Error('PCSX2_RUNTIME_EXITED');
+    }
+
+    const discBlockPtr = module._pcsx2web_disc_block() >>> 0;
+    discBridge = attachDiscBridge(module.wasmMemory, discBlockPtr, reader, reportFailure);
+    frameDescPtr = module._pcsx2web_frame() >>> 0;
+    memcardStatusPtr = module._pcsx2web_memcard_status() >>> 0;
+
+    module.FS.mkdirTree('/bios');
+    module.FS.mkdirTree('/disc');
+    module.FS.mkdirTree('/memcards');
+    module.FS.mkdirTree('/states');
+
+    const biosFileName = 'bios.bin';
+    module.FS.writeFile(`/bios/${biosFileName}`, biosBytes);
+
+    const discPath = `/disc/game.${extension}`;
+    module.FS.writeFile(discPath, new Uint8Array(0));
+
+    if (restored) {
+      const cards = restoreCheckpointFiles(module.FS, restored, '/states/boot.p2s');
+      if (!cards[0]) {
+        module.FS.writeFile('/memcards/slot1.ps2', createBlankMemoryCard());
+        cards[0] = 'slot1.ps2';
+      }
+      await setMemcard(0, cards[0]);
+      if (cards[1]) {
+        await setMemcard(1, cards[1]);
+      }
+      if (module.ccall('pcsx2web_set_boot_state', 'number', ['string'], ['/states/boot.p2s']) !== 0) {
+        throw Error('PCSX2_RESTORE_STATE_REJECTED');
+      }
+    } else {
+      module.FS.writeFile('/memcards/slot1.ps2', createBlankMemoryCard());
+      await setMemcard(0, 'slot1.ps2');
+    }
+
+    // Start Web Audio worklet for SPU2 sound output.
+    const AudioContextCtor = win.AudioContext || win.webkitAudioContext;
+    if (AudioContextCtor) {
+      try {
+        audioCtx = new AudioContextCtor({ sampleRate: 48000, latencyHint: 'interactive' });
+      } catch {
+        try {
+          audioCtx = new AudioContextCtor({ latencyHint: 'interactive' });
+        } catch {
+          audioCtx = null;
+        }
+      }
+      if (audioCtx) {
+        gainNode = audioCtx.createGain();
+        gainNode.gain.value = volume;
+        gainNode.connect(audioCtx.destination);
+        module.pcsx2webAudioContext = audioCtx;
+        module.pcsx2webAudioReady = (node) => {
+          if (stopped || !node || !gainNode) {
+            return;
+          }
+          audioNode = node;
+          try {
+            node.connect(gainNode);
+          } catch { /* Audio graph may already be closing. */ }
+        };
+        module._pcsx2web_audio_start();
+      }
+    }
+
+    // Feed display canvas backing size to WebGPU surface.
+    const pushSurfaceSize = () => {
+      if (stopped || !module?._pcsx2web_surface_size) {
+        return;
+      }
+      const dpr = Math.max(1, Math.min(2, win.devicePixelRatio || 1));
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(320, Math.min(1920, Math.round((rect.width || 640) * dpr)));
+      const h = Math.max(240, Math.min(1440, Math.round((rect.height || 480) * dpr)));
+      module._pcsx2web_surface_size(w, h, dpr);
+    };
+    pushSurfaceSize();
+    if (typeof win.ResizeObserver === 'function') {
+      resizeObserver = new win.ResizeObserver(() => pushSurfaceSize());
+      resizeObserver.observe(canvas);
+    }
+
+    rafId = win.requestAnimationFrame(draw2dLoop);
+
+    const bootRc = module.ccall('pcsx2web_boot_disc', 'number', ['string', 'string', 'number'], [biosFileName, discPath, 0]);
+    if (bootRc !== 0) {
+      throw Error('PCSX2_BOOT_REJECTED');
+    }
+
+    const bootDeadline = performance.now() + 180000;
+    while (performance.now() < bootDeadline) {
+      if (stopped || options.signal?.aborted) {
+        throw Error('PCSX2_RUNTIME_EXITED');
+      }
+      if (failure) {
+        throw failure;
+      }
+      const st = module._pcsx2web_state();
+      if (st === WEB_STATE_FAILED || st === WEB_STATE_STOPPED) {
+        throw Error('PCSX2_BOOT_FAILED');
+      }
+      if (st === WEB_STATE_RUNNING && presentedFrames > 0) {
+        break;
+      }
+      await sleep(20);
+    }
+    if (presentedFrames === 0) {
+      throw Error('PCSX2_BOOT_TIMEOUT');
+    }
+
+    if (restored) {
+      try { module.FS.unlink('/states/boot.p2s'); } catch {}
+      module.ccall('pcsx2web_set_boot_state', 'number', ['string'], ['']);
+    }
+
+    input = bindInput(module, canvas, win, unlockAudio);
+    canvas.focus();
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+
+  return {
+    canvas,
+    frameCount: () => Math.max(presentedFrames, module._pcsx2web_vsync_count() >>> 0),
+    async pause() {
+      input?.pause();
+      await setVmPaused(true);
+      paused = true;
+      if (audioCtx && audioCtx.state === 'running') {
+        await audioCtx.suspend().catch(() => {});
+      }
+    },
+    async resume() {
+      await setVmPaused(false);
+      paused = false;
+      unlockAudio();
+      input?.resume();
+    },
+    async checkpoint() {
+      const wasPaused = paused;
+      input?.pause();
+      if (!wasPaused) {
+        await setVmPaused(true);
+      }
+      const statePath = '/states/checkpoint.p2s';
+      try {
+        await waitMemcardIdle();
+        await runStateOp(true, statePath);
+        const files = captureCheckpointFiles(module.FS, statePath);
+        return encodeCheckpoint(files, options.disc.sha256);
+      } finally {
+        try { module.FS.unlink(statePath); } catch {}
+        if (!wasPaused && !stopped) {
+          await setVmPaused(false);
+          input?.resume();
+        }
+      }
+    },
+    screenshot: () => new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => (blob?.size ? resolve(blob) : reject(Error('PCSX2_SCREENSHOT_FAILED'))), 'image/png');
+    }),
+    setVolume(value) {
+      volume = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 1));
+      if (gainNode) {
+        gainNode.gain.value = volume;
+      }
+    },
+    setVideoMode(mode) {
+      const crisp = mode === 'pixel';
+      module._pcsx2web_set_crisp(crisp ? 1 : 0);
+      canvas.style.imageRendering = crisp ? 'pixelated' : 'auto';
+    },
+    stop,
+  };
+}
+
+function loadEmscriptenModule(win, config) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, mod) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      win.clearTimeout(timer);
+      config.signal?.removeEventListener('abort', onAbort);
+      if (err) {
+        reject(err);
+      } else {
+        resolve(mod);
+      }
+    };
+    const onAbort = () => finish(Error('PCSX2_RUNTIME_EXITED'));
+    const timer = win.setTimeout(() => finish(Error('PCSX2_INIT_TIMEOUT')), 60000);
+    config.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const Module = {
+      arguments: config.args,
+      tstFramePort: config.onFramePort,
+      tstGpuFallback: () => {},
+      tstGpuMode: () => {},
+      print: () => {},
+      printErr: () => {},
+      locateFile: (path) => {
+        if (path.endsWith('.wasm')) return config.wasmUrl;
+        if (path.endsWith('.data')) return config.dataUrl;
+        if (path.endsWith('.js')) return config.jsUrl;
+        return path;
+      },
+      onRuntimeInitialized() {
+        finish(null, Module);
+      },
+      onAbort(what) {
+        config.onAbort?.(what);
+        finish(Error('PCSX2_CORE_ABORTED'));
+      },
+    };
+    win.Module = Module;
+
+    const script = win.document.createElement('script');
+    script.src = config.jsUrl;
+    script.async = true;
+    script.addEventListener('error', () => finish(Error('PCSX2_SCRIPT_LOAD_FAILED')), { once: true });
+    config.onScript?.(script);
+    win.document.head.append(script);
+  });
+}
+
+function assetURL(assets, name) {
+  const url = assets?.[name];
+  if (typeof url !== 'string' || !url.startsWith('blob:')) {
+    throw Error('PCSX2_ASSET_INVALID');
+  }
+  return url;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+if (typeof window !== 'undefined') {
+  window.__RETROM_PCSX2_CORE_MODULE_V1__ = {
+    RETROM_PCSX2_ABI,
+    RETROM_PCSX2_CHECKPOINT_MAX_BYTES,
+    contentAbi,
+    contractSha256,
+    createRetromPcsx2,
+  };
+}

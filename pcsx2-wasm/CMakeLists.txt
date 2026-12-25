@@ -56,6 +56,8 @@ set(PCSX2_WASM_EXPORTS
 	_pcsx2web_boot
 	_pcsx2web_stop
 	_pcsx2web_state
+	_pcsx2web_set_paused
+	_pcsx2web_is_paused
 	_pcsx2web_speed
 	_pcsx2web_vps
 	_pcsx2web_thread_usage
@@ -69,6 +71,7 @@ set(PCSX2_WASM_EXPORTS
 	_pcsx2web_frame
 	_pcsx2web_surface_size
 	_pcsx2web_set_crisp
+	_pcsx2web_set_upscale
 	_pcsx2web_set_tv_shader
 	_pcsx2web_set_ee_cycle_rate
 	_pcsx2web_vsync_count
@@ -130,7 +133,7 @@ target_link_options(pcsx2-wasm PRIVATE
 	"-sDEFAULT_PTHREAD_STACK_SIZE=2MB"
 	"-sFORCE_FILESYSTEM=1"
 	"-sEXPORTED_FUNCTIONS=${PCSX2_WASM_EXPORTS}"
-	"-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,FS,HEAPU8,HEAP32,wasmMemory"
+	"-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,FS,HEAPU8,HEAP32,wasmMemory,PThread"
 	# The GS thread waits for WebGPU (adapter, device, readbacks) by suspending its stack with JSPI
 	# (docs/web-port/WEBGPU-DESIGN.md §3.2). It only wraps main() and thread entry points; the
 	# pcsx2web_* exports stay synchronous. jspi-fallback.js lets the module start in browsers

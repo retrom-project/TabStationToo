@@ -89,6 +89,7 @@ namespace
 			case WGPUTextureFormat_R32Float:
 			case WGPUTextureFormat_R16Uint:
 			case WGPUTextureFormat_R32Uint:
+			case WGPUTextureFormat_RGBA16Unorm:
 				return false;
 			default:
 				return true;

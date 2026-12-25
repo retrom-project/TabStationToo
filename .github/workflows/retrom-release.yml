@@ -1,0 +1,87 @@
+name: Retrom Core Release
+
+on:
+  push:
+    tags: [retrom-core-gd76ba9ff3e94-r*]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: retrom-core-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EMSCRIPTEN_VERSION: "6.0.12"
+  CMAKE_VERSION: "4.4.4"
+  EMSDK_COMMIT: 35ff8a6d150541276abbc6bae512ca90bcfbe220
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate immutable tag and maintenance branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^retrom-core-gd76ba9ff3e94-r[1-9][0-9]*(-rc\.[1-9][0-9]*)?$ ]]
+          remote_tag_ref="refs/retrom-release/$GITHUB_REF_NAME"
+          git fetch origin "refs/tags/$GITHUB_REF_NAME:$remote_tag_ref"
+          test "$(git cat-file -t "$remote_tag_ref")" = tag
+          test "$(git rev-list -n 1 "$remote_tag_ref")" = "$GITHUB_SHA"
+          git fetch --no-tags origin retrom/gd76ba9ff3e94
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+          git merge-base --is-ancestor d76ba9ff3e94093e6982408f08329b40cb553141 "$GITHUB_SHA"
+      - name: Install Ninja and CMake ${{ env.CMAKE_VERSION }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ninja-build
+          PIPX_BIN_DIR="$HOME/.local/bin" pipx install "cmake==$CMAKE_VERSION"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Restore Emscripten
+        id: emsdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/emsdk
+          key: emsdk-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Emscripten ${{ env.EMSCRIPTEN_VERSION }}
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q ~/emsdk
+          git -C ~/emsdk fetch -q --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK_COMMIT"
+          git -C ~/emsdk checkout -q --detach FETCH_HEAD
+          ~/emsdk/emsdk install "$EMSCRIPTEN_VERSION"
+          ~/emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
+      - name: Restore third-party WASM dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: deps-wasm
+          key: deps-wasm-${{ env.EMSCRIPTEN_VERSION }}-cmake${{ env.CMAKE_VERSION }}-${{ runner.os }}-${{ hashFiles('tools/wasm/build-dependencies-wasm.sh') }}
+      - name: Build third-party WASM dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          source ~/emsdk/emsdk_env.sh >/dev/null
+          tools/wasm/build-dependencies-wasm.sh deps-wasm
+          rm -rf deps-build-wasm
+      - name: Build release assets
+        env:
+          EMSDK_ROOT: /home/runner/emsdk
+          DEPS_WASM_DIR: ${{ github.workspace }}/deps-wasm
+          CMAKE_BIN: /home/runner/.local/bin/cmake
+        run: |
+          mkdir "$RUNNER_TEMP/pcsx2-candidate"
+          bash .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/pcsx2-candidate"
+          python3 .github/rpg-runtime/release.py --candidate "$RUNNER_TEMP/pcsx2-candidate" --output "$RUNNER_TEMP/pcsx2-release" --tag "$GITHUB_REF_NAME"
+      - name: Publish immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/pcsx2-release/"* --verify-tag --generate-notes "${flags[@]}"
