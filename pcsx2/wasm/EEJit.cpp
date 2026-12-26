@@ -224,6 +224,30 @@ namespace
 		return static_cast<u32>(reinterpret_cast<uptr>(f));
 	}
 
+	void EejitVCallMS(u32 addr)
+	{
+		_vu0FinishMicro();
+		vu0ExecMicro(addr);
+	}
+	void EejitVCallMSR()
+	{
+		_vu0FinishMicro();
+		vu0ExecMicro(VU0.VI[REG_CMSAR0].US[0]);
+	}
+	void EejitVu0Finish()
+	{
+		_vu0FinishMicro();
+	}
+	void EejitVu0SyncFinish()
+	{
+		vu0SyncFinishInterlocked();
+	}
+	void EejitVu0SyncWait()
+	{
+		vu0Sync();
+		_vu0WaitMicro();
+	}
+
 	u32 GPR(u32 r) { return Addr(&cpuRegs.GPR.r[r].UD[0]); }
 	u32 GPRHi(u32 r) { return Addr(&cpuRegs.GPR.r[r].UD[1]); }
 
@@ -3633,7 +3657,7 @@ namespace
 		{
 			None, Fmac, QMFC2, QMTC2, CFC2, CTC2, NOP, MOVE, MR32, ABS, ITOF, FTOI,
 			MaxMin, Opmul, Clip, Div, Sqrt, Rsqrt, WaitQ, Mfir,
-			RNext, RGet, RInit, RXor, VuMem
+			RNext, RGet, RInit, RXor, VuMem, VCallMS, VCallMSR
 		};
 		enum FK { FADD, FSUB, FMUL, FMADD, FMSUB };
 		struct Cop2Op
@@ -3752,7 +3776,13 @@ namespace
 					break;
 				default:
 					if (!sp2)
+					{
+						if (op == 0x38)
+							o.type = C2::VCallMS;
+						else if (op == 0x39)
+							o.type = C2::VCallMSR;
 						break;
+					}
 					switch (op)
 					{
 						case 0x30: o.type = C2::MOVE; break;
@@ -4736,6 +4766,22 @@ namespace
 			}
 			else if (EEJit::g_dbgmask & 0x10000)
 				return false;
+			if (!lq && !sq && (o.type == C2::VCallMS || o.type == C2::VCallMSR))
+			{
+				// VCALLMS/VCALLMSR only touch VU0 and cpuRegs.cycle (never EE GPRs, FPU, or cpuRegs.pc).
+				m_pending += d.op->cycles;
+				s_native_instrs++;
+				FlushCycles();
+				if (o.type == C2::VCallMS)
+				{
+					f.i32_const(static_cast<s32>((code >> 6) & 0x7fff));
+					f.i32_const(static_cast<s32>(FnIndex(&EejitVCallMS)));
+					f.call_indirect(m_tiv, 0);
+				}
+				else
+					CallVoid(FnIndex(&EejitVCallMSR));
+				return true;
+			}
 			m_pending += d.op->cycles;
 			s_native_instrs++;
 			// The registers both paths need, so that the slow path starts from the state of every br_if to it.
@@ -4835,7 +4881,7 @@ namespace
 			if (d.kind == Kind::COP2)
 			{
 				const Cop2Op o = DecodeCop2(code);
-				if (o.type == C2::None || o.type == C2::VuMem)
+				if (o.type == C2::None || o.type == C2::VuMem || o.type == C2::VCallMS || o.type == C2::VCallMSR)
 					return false;
 				if (EEJit::g_dbgmask & (1u << static_cast<int>(o.type)))
 					return false;
@@ -4909,25 +4955,89 @@ namespace
 		void EmitCop2Run(u32 pc, const std::vector<Cop2RunOp>& run)
 		{
 			Function& f = m_fn;
-			Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
-			f.i32_const(1);
-			f.i32_and();
-			f.if_unlikely();
+			const Cop2RunOp& first = run[0];
+			// When run[0] is an interlocked COP2 op (or COP2_SPECIAL), synchronize VU0 directly without
+			// flushing EE GPRs or aborting the block to the dispatcher.
+			enum class SyncKind { None, Finish, SyncFinish, SyncWait };
+			SyncKind sync_kind = SyncKind::None;
+			if (first.d.kind == Kind::COP2)
 			{
-				const RegState saved = SaveRegs();
-				const u32 saved_pending = m_pending;
-				const bool saved_dirty = m_cyc_dirty;
-				m_pending += run[0].d.op->cycles;
-				StorePcCode(pc, run[0].code);
-				FlushCycles();
-				WritebackAll();
-				CallVoid(FnIndex(run[0].d.op->interpret));
-				Leave(kAnyPc, false);
-				m_pending = saved_pending;
-				m_cyc_dirty = saved_dirty;
-				RestoreRegs(saved);
+				if (Rs(first.code) >= 16)
+					sync_kind = SyncKind::Finish;
+				else if ((first.c2op.type == C2::QMFC2 || first.c2op.type == C2::CFC2) && (first.code & 1))
+					sync_kind = SyncKind::SyncFinish;
+				else if ((first.c2op.type == C2::QMTC2 || first.c2op.type == C2::CTC2) && (first.code & 1))
+					sync_kind = SyncKind::SyncWait;
 			}
-			f.end();
+
+			bool first_cycles_added = false;
+			if (sync_kind != SyncKind::None)
+			{
+				m_pending += first.d.op->cycles;
+				first_cycles_added = true;
+				Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
+				f.i32_const(1);
+				f.i32_and();
+				f.if_unlikely();
+				{
+					FlushCyclesSlowPath();
+					if (sync_kind == SyncKind::Finish)
+						CallVoid(FnIndex(&EejitVu0Finish));
+					else if (sync_kind == SyncKind::SyncFinish)
+						CallVoid(FnIndex(&EejitVu0SyncFinish));
+					else
+					{
+						CallVoid(FnIndex(&EejitVu0SyncWait));
+						// M-bit break can leave VPU_STAT & 1 set; execute run[0] directly and leave to pc + 4.
+						Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
+						f.i32_const(1);
+						f.i32_and();
+						f.if_unlikely();
+						{
+							const RegState saved = SaveRegs();
+							const u32 saved_pending = m_pending;
+							const bool saved_dirty = m_cyc_dirty;
+							if (first.c2op.type == C2::QMTC2)
+								Writeback(Rt(first.code));
+							EmitCop2Body(first.code, first.c2op);
+							StorePcCode(pc, first.code);
+							m_pending = 0;
+							m_cyc_dirty = false;
+							WritebackAll();
+							Leave(pc + 4, true);
+							m_pending = saved_pending;
+							m_cyc_dirty = saved_dirty;
+							RestoreRegs(saved);
+						}
+						f.end();
+					}
+				}
+				f.end();
+				if (m_pending || m_cyc_dirty)
+					m_cyc_dirty = true;
+			}
+			else
+			{
+				Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
+				f.i32_const(1);
+				f.i32_and();
+				f.if_unlikely();
+				{
+					const RegState saved = SaveRegs();
+					const u32 saved_pending = m_pending;
+					const bool saved_dirty = m_cyc_dirty;
+					m_pending += first.d.op->cycles;
+					StorePcCode(pc, first.code);
+					FlushCycles();
+					WritebackAll();
+					CallVoid(FnIndex(first.d.op->interpret));
+					Leave(kAnyPc, false);
+					m_pending = saved_pending;
+					m_cyc_dirty = saved_dirty;
+					RestoreRegs(saved);
+				}
+				f.end();
+			}
 
 			Cop2Cache c2;
 			u32 i = 0;
@@ -5083,7 +5193,8 @@ namespace
 					i += n;
 					continue;
 				}
-				m_pending += o0.d.op->cycles;
+				if (!(i == 0 && first_cycles_added))
+					m_pending += o0.d.op->cycles;
 				s_native_instrs++;
 				EmitCop2Body(o0.code, o0.c2op, &c2);
 				i++;

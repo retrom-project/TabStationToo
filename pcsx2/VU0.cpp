@@ -136,6 +136,11 @@ static __fi void _vu0SyncFinish(bool interlocked)
 		_vu0FinishMicro();
 }
 
+void vu0SyncFinishInterlocked()
+{
+	_vu0SyncFinish(true);
+}
+
 namespace R5900 {
 namespace Interpreter{
 namespace OpcodeImpl
