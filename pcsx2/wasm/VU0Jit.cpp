@@ -106,6 +106,7 @@ namespace VU0Jit
 			void Drop(Program* p);
 
 			std::array<std::vector<Program*>, NUM_PCS> m_by_pc; // most recently used first
+			std::array<Program*, NUM_PCS> m_clean_by_pc = {}; // direct O(1) cache for all-empty pipeline entries
 			std::vector<std::unique_ptr<Program>> m_programs;
 			std::vector<std::unique_ptr<Module>> m_modules;
 			u32 m_epoch = 1;
@@ -143,12 +144,15 @@ namespace VU0Jit
 		m_programs.clear();
 		for (auto& l : m_by_pc)
 			l.clear();
+		m_clean_by_pc.fill(nullptr);
 		m_epoch++;
 		m_flushes++;
 	}
 
 	void State::Drop(Program* p)
 	{
+		if (m_clean_by_pc[p->pc >> 3] == p)
+			m_clean_by_pc[p->pc >> 3] = nullptr;
 		auto& list = m_by_pc[p->pc >> 3];
 		const auto it = std::find(list.begin(), list.end(), p);
 		if (it != list.end())
@@ -268,6 +272,7 @@ namespace VU0Jit
 			p->prog_idx = static_cast<u32>(m_programs.size());
 			raw->programs++;
 			list.insert(list.begin(), p.get());
+			m_clean_by_pc[b.pc >> 3] = nullptr;
 			if (k == 0)
 				entry = p.get();
 			m_programs.push_back(std::move(p));
@@ -309,10 +314,25 @@ namespace VU0Jit
 			bool refused = false;
 			if (!force_step && !p && !pending)
 			{
-				Signature sig;
-				refused = DeriveSignature(VU0, &sig) != Refusal::None;
-				if (!refused)
-					p = Find(VU0.VI[REG_TPC].UL & VU0_PROGMASK, sig);
+				const u32 pc = VU0.VI[REG_TPC].UL & VU0_PROGMASK;
+				if (IsCleanPipeline(VU0))
+				{
+					p = m_clean_by_pc[pc >> 3];
+					if (!p) [[unlikely]]
+					{
+						static constexpr Signature kCleanSig = {};
+						p = Find(pc, kCleanSig);
+						if (p && !p->module->needs_compare)
+							m_clean_by_pc[pc >> 3] = p;
+					}
+				}
+				else
+				{
+					Signature sig;
+					refused = DeriveSignature(VU0, &sig) != Refusal::None;
+					if (!refused)
+						p = Find(pc, sig);
+				}
 			}
 			const bool loaded = p && p->module->fn.IsLoaded();
 			// With slices, the block's code stops where the slice ends; without, the whole block must fit.
@@ -374,13 +394,16 @@ namespace VU0Jit
 			if (x.chain)
 			{
 				const u32 tpc = VU0.VI[REG_TPC].UL & VU0_PROGMASK;
-				const Signature sig = x.sig; // Find may drop the module x belongs to
 				if (x.dynamic_tpc)
+				{
+					const Signature sig = x.sig; // Find may drop the module x belongs to
 					next = Find(tpc, sig);
+				}
 				else if (slot.next && slot.next_epoch == m_epoch)
 					next = slot.next;
 				else
 				{
+					const Signature sig = x.sig;
 					const u32 epoch = m_epoch;
 					next = Find(tpc, sig);
 					if (m_epoch == epoch) // nothing was compiled, dropped or flushed: the slot is still there
@@ -435,6 +458,7 @@ namespace VU0Jit
 			m_dirty = false;
 			for (auto& m : m_modules)
 				m->needs_compare = true;
+			m_clean_by_pc.fill(nullptr);
 			m_epoch++;
 		}
 		if (s_lockstep)

@@ -107,33 +107,10 @@ namespace VU1Jit
 		return p;
 	}
 
-	void NormalizeRings(VURegs& R)
-	{
-		if (R.fmacreadpos)
-		{
-			fmacPipe t[4];
-			for (u32 k = 0; k < 4; k++)
-				t[k] = R.fmac[(R.fmacreadpos + k) & 3];
-			std::memcpy(R.fmac, t, sizeof(t));
-			R.fmacreadpos = 0;
-			R.fmacwritepos = R.fmaccount & 3;
-		}
-		if (R.ialureadpos)
-		{
-			ialuPipe t[4];
-			for (u32 k = 0; k < 4; k++)
-				t[k] = R.ialu[(R.ialureadpos + k) & 3];
-			std::memcpy(R.ialu, t, sizeof(t));
-			R.ialureadpos = 0;
-			R.ialuwritepos = R.ialucount & 3;
-		}
-	}
-
-	void ApplyExit(VURegs& R, const BlockExit& x, u64 base)
+	void ApplyExitPipes(VURegs& R, const BlockExit& x, u64 base)
 	{
 		const PipeImage& m = x.pipes;
 		const auto rel = [base](u64 model_time) { return base + (model_time - TIMING_MODEL_BASE); };
-		R.cycle = rel(m.cycle);
 
 		// Entries pending since the entry (model times below the base) keep their own times; new ones get the model's.
 		for (u32 i = 0; i < m.fmaccount; i++)
@@ -186,29 +163,6 @@ namespace VU1Jit
 			else
 			{
 				R.efu.Cycle += x.efu_cycle_adjust;
-			}
-		}
-
-		R.VIBackupCycles = m.VIBackupCycles;
-		R.VIRegNumber = m.VIRegNumber;
-		if (!x.dynamic_tpc)
-			R.VI[REG_TPC].UL = x.tpc;
-		R.branch = x.branch;
-		if (x.branch)
-			R.branchpc = x.branchpc;
-		R.takedelaybranch = false;
-		R.ebit = x.ebit;
-		if (x.mbit)
-			R.flags |= VUFLAG_MFLAGSET;
-		if (x.kind == ExitKind::End)
-		{
-			if (&R == &VU1)
-				vu1InterpMTVURunning = false;
-			else
-			{
-				// _vu0Exec's program end (VU0microInterp.cpp:183-191).
-				VU0.VI[REG_VPU_STAT].UL &= ~0x1;
-				vif0Regs.stat.VEW = false;
 			}
 		}
 	}
@@ -343,11 +297,9 @@ namespace VU1Jit
 					v = m_f.local(ValType::V128);
 				for (u32& i : m_i)
 					i = m_f.local(ValType::I32);
+				m_chop_f = m_f.local(ValType::F32);
 				if (m_chop)
-				{
 					m_chop_d = m_f.local(ValType::F64);
-					m_chop_f = m_f.local(ValType::F32);
-				}
 				m_hc_old = m_f.local(ValType::I32);
 				m_hc_new = m_f.local(ValType::I32);
 				m_hs = m_f.local(ValType::V128);
@@ -2435,6 +2387,148 @@ namespace VU1Jit
 					m_f.local_get(st);
 					m_f.local_set(m_pstat);
 					m_pstat_zero = false;
+					m_out->native_ops++;
+					return true;
+				}
+				case L::ESADD:
+				case L::ERSADD:
+				case L::ELENG:
+				case L::ERLENG:
+				{
+					// _vuESADD / _vuERSADD / _vuELENG / _vuERLENG (VUops.cpp:1818-1859): EFU ops.
+					const u32 a = m_v[0], pf = m_chop_f;
+					VF(fs);
+					m_f.local_set(a);
+					Clamp(a);
+					m_f.local_get(a);
+					m_f.local_get(a);
+					Simd(Simd::F32x4Mul);
+					m_f.local_tee(a);
+					m_f.simd_lane(Simd::F32x4ExtractLane, 0);
+					m_f.local_get(a);
+					m_f.simd_lane(Simd::F32x4ExtractLane, 1);
+					m_f.f32_add();
+					m_f.local_get(a);
+					m_f.simd_lane(Simd::F32x4ExtractLane, 2);
+					m_f.f32_add();
+					m_f.local_set(pf);
+					if (p.ins.lo == L::ERSADD)
+					{
+						m_f.local_get(pf);
+						m_f.f32_const(0.0f);
+						m_f.f32_ne();
+						m_f.if_();
+						m_f.f32_const(1.0f);
+						m_f.local_get(pf);
+						m_f.f32_div();
+						m_f.local_set(pf);
+						m_f.end();
+					}
+					else if (p.ins.lo == L::ELENG || p.ins.lo == L::ERLENG)
+					{
+						m_f.local_get(pf);
+						m_f.f32_const(0.0f);
+						m_f.f32_ge();
+						m_f.if_();
+						m_f.local_get(pf);
+						m_f.f32_sqrt();
+						m_f.local_set(pf);
+						if (p.ins.lo == L::ERLENG)
+						{
+							m_f.local_get(pf);
+							m_f.f32_const(0.0f);
+							m_f.f32_ne();
+							m_f.if_();
+							m_f.f32_const(1.0f);
+							m_f.local_get(pf);
+							m_f.f32_div();
+							m_f.local_set(pf);
+							m_f.end();
+						}
+						m_f.end();
+					}
+					St32(A(R.p), [&] {
+						m_f.local_get(pf);
+						m_f.i32_reinterpret_f32();
+					});
+					m_out->native_ops++;
+					return true;
+				}
+				case L::ESUM:
+				{
+					// _vuESUM (VUops.cpp:1904-1908)
+					const u32 a = m_v[0];
+					VF(fs);
+					m_f.local_set(a);
+					Clamp(a);
+					St32(A(R.p), [&] {
+						m_f.local_get(a);
+						m_f.simd_lane(Simd::F32x4ExtractLane, 0);
+						m_f.local_get(a);
+						m_f.simd_lane(Simd::F32x4ExtractLane, 1);
+						m_f.f32_add();
+						m_f.local_get(a);
+						m_f.simd_lane(Simd::F32x4ExtractLane, 2);
+						m_f.f32_add();
+						m_f.local_get(a);
+						m_f.simd_lane(Simd::F32x4ExtractLane, 3);
+						m_f.f32_add();
+						m_f.i32_reinterpret_f32();
+					});
+					m_out->native_ops++;
+					return true;
+				}
+				case L::ERCPR:
+				case L::ESQRT:
+				case L::ERSQRT:
+				{
+					// _vuERCPR / _vuESQRT / _vuERSQRT (VUops.cpp:1910-1948)
+					const u32 pf = m_chop_f;
+					VFLane(fs, (code >> 21) & 3);
+					ScalarDouble();
+					m_f.f32_reinterpret_i32();
+					m_f.local_set(pf);
+					if (p.ins.lo == L::ERCPR)
+					{
+						m_f.local_get(pf);
+						m_f.f32_const(0.0f);
+						m_f.f32_ne();
+						m_f.if_();
+						m_f.f64_const(1.0);
+						m_f.local_get(pf);
+						m_f.f64_promote_f32();
+						m_f.f64_div();
+						m_f.f32_demote_f64();
+						m_f.local_set(pf);
+						m_f.end();
+					}
+					else
+					{
+						m_f.local_get(pf);
+						m_f.f32_const(0.0f);
+						m_f.f32_ge();
+						m_f.if_();
+						m_f.local_get(pf);
+						m_f.f32_sqrt();
+						m_f.local_set(pf);
+						if (p.ins.lo == L::ERSQRT)
+						{
+							m_f.local_get(pf);
+							m_f.f32_const(0.0f);
+							m_f.f32_ne();
+							m_f.if_();
+							m_f.f32_const(1.0f);
+							m_f.local_get(pf);
+							m_f.f32_div();
+							m_f.local_set(pf);
+							m_f.end();
+						}
+						m_f.end();
+					}
+					St32(A(R.p), [&] {
+						m_f.local_get(pf);
+						m_f.i32_reinterpret_f32();
+					});
 					m_out->native_ops++;
 					return true;
 				}

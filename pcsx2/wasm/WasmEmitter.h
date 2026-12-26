@@ -342,8 +342,10 @@ namespace WasmJit
 		void i64_shl() { op(0x86); }
 		void i64_shr_u() { op(0x88); }
 		void f32_eq() { op(0x5b); }
+		void f32_ne() { op(0x5c); }
 		void f32_lt() { op(0x5d); }
 		void f32_le() { op(0x5f); }
+		void f32_ge() { op(0x60); }
 		void f64_gt() { op(0x64); }
 		void i32_trunc_f32_s() { op(0xa8); }
 		void i32_trunc_f32_u() { op(0xa9); }

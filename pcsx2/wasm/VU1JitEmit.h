@@ -20,8 +20,12 @@
 #pragma once
 
 #include "VU1JitAnalysis.h"
+#include "Vif.h"
 
+#include <cstring>
 #include <vector>
+
+extern bool vu1InterpMTVURunning;
 
 namespace VU1Jit
 {
@@ -145,13 +149,85 @@ namespace VU1Jit
 	// with g_vu0_slices, as CompiledBlock.
 	bool CompileModule(int vu, u32 pc, const Signature& sig, const ModuleSource& source, CompiledModule* out);
 
-	// After generated code returned exit x: writes the timing state, TPC and the control state. base is VU1.cycle at
-	// the entry.
-	void ApplyExit(VURegs& R, const BlockExit& x, u64 base);
+	// Slow path for ApplyExit when any pipe entry is active at the exit.
+	void ApplyExitPipes(VURegs& R, const BlockExit& x, u64 base);
+
+	// After generated code returned exit x: writes the timing state, TPC and the control state. base is VU.cycle at
+	// the entry. Fast-paths empty pipelines (including every ExitKind::End).
+	inline void ApplyExit(VURegs& R, const BlockExit& x, u64 base)
+	{
+		const PipeImage& m = x.pipes;
+		R.cycle = base + (m.cycle - TIMING_MODEL_BASE);
+		if ((m.fmaccount | m.ialucount | m.fdiv.enable | m.efu.enable) == 0)
+		{
+			R.fmacreadpos = m.fmacreadpos;
+			R.fmacwritepos = m.fmacwritepos;
+			R.fmaccount = 0;
+			R.ialureadpos = m.ialureadpos;
+			R.ialuwritepos = m.ialuwritepos;
+			R.ialucount = 0;
+			R.fdiv.enable = 0;
+			R.efu.enable = 0;
+		}
+		else
+		{
+			ApplyExitPipes(R, x, base);
+		}
+		R.VIBackupCycles = m.VIBackupCycles;
+		R.VIRegNumber = m.VIRegNumber;
+		if (!x.dynamic_tpc)
+			R.VI[REG_TPC].UL = x.tpc;
+		R.branch = x.branch;
+		if (x.branch)
+			R.branchpc = x.branchpc;
+		R.takedelaybranch = false;
+		R.ebit = x.ebit;
+		if (x.mbit)
+			R.flags |= VUFLAG_MFLAGSET;
+		if (x.kind == ExitKind::End)
+		{
+			if (&R == &VU1)
+				vu1InterpMTVURunning = false;
+			else
+			{
+				// _vu0Exec's program end (VU0microInterp.cpp:183-191).
+				VU0.VI[REG_VPU_STAT].UL &= ~0x1;
+				vif0Regs.stat.VEW = false;
+			}
+		}
+	}
 
 	// Rotates the FMAC and IALU rings so that their read positions are 0, as blocks expect at their entry. Ring
-	// positions are not observable (the interpreter only uses them relative to each other).
-	void NormalizeRings(VURegs& R);
+	// positions are not observable (the interpreter only uses them relative to each other), and empty rings need no copy.
+	inline void NormalizeRings(VURegs& R)
+	{
+		if (R.fmacreadpos)
+		{
+			const u32 n = R.fmaccount;
+			if (n)
+			{
+				fmacPipe t[4];
+				for (u32 k = 0; k < n; k++)
+					t[k] = R.fmac[(R.fmacreadpos + k) & 3];
+				std::memcpy(R.fmac, t, n * sizeof(fmacPipe));
+			}
+			R.fmacreadpos = 0;
+			R.fmacwritepos = n & 3;
+		}
+		if (R.ialureadpos)
+		{
+			const u32 n = R.ialucount;
+			if (n)
+			{
+				ialuPipe t[4];
+				for (u32 k = 0; k < n; k++)
+					t[k] = R.ialu[(R.ialureadpos + k) & 3];
+				std::memcpy(R.ialu, t, n * sizeof(ialuPipe));
+			}
+			R.ialureadpos = 0;
+			R.ialuwritepos = n & 3;
+		}
+	}
 
 	// VU1.cycle at the entry of the running block, for the helpers. A block that loops (CompiledBlock::loops) moves it
 	// to the start of each pass, so after it returns it is the base of the pass that exited.

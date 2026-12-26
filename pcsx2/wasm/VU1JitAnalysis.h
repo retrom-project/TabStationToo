@@ -183,6 +183,14 @@ namespace VU1Jit
 
 	Refusal DeriveSignature(const VURegs& vu, Signature* out);
 
+	// Fast inline check matching DeriveSignature()'s all-empty clean pipeline state.
+	inline bool IsCleanPipeline(const VURegs& vu)
+	{
+		return (vu.fmaccount | vu.ialucount | vu.fdiv.enable | vu.efu.enable | vu.VIBackupCycles) == 0 &&
+			vu.fmacreadpos <= 3 && vu.fmacreadpos == vu.fmacwritepos &&
+			vu.ialureadpos <= 3 && vu.ialureadpos == vu.ialuwritepos;
+	}
+
 	//////////////////////////////////////////////////////////////////////////
 	// The timing model (section 4.2)
 

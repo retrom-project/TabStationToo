@@ -196,6 +196,7 @@ namespace VU1Jit
 			Program* next = nullptr; // the block that follows this exit, while next_epoch is current
 			u32 next_epoch = 0;
 			u32 dyn_tpc = ~0u; // inline 1-entry target cache for JR/JALR exits
+			u32 dyn_target = ~0u; // unmasked TPC corresponding to dyn_tpc (already learned in jump->targets)
 			Program* dyn_next = nullptr;
 			u32 dyn_epoch = 0;
 			Jump* jump = nullptr; // a JR/JALR's learned targets, once it went to one
@@ -226,6 +227,7 @@ namespace VU1Jit
 			// Merging (ThreadState::Merge): exits to other modules since it was compiled, how many times its entry was
 			// recompiled into the module it is, and how many targets its jumps had learned then (JumpTargetCount).
 			u64 chain_exits;
+			u64 merge_at;
 			u32 generation;
 			u32 jump_targets;
 		};
@@ -318,6 +320,7 @@ namespace VU1Jit
 
 			Context m_ctx = {};
 			std::array<std::vector<Program*>, NUM_PCS> m_by_pc; // most recently used first
+			std::array<Program*, NUM_PCS> m_clean_by_pc = {}; // direct O(1) cache for all-empty pipeline entries
 			std::vector<std::unique_ptr<Program>> m_programs;
 			std::vector<std::unique_ptr<Module>> m_modules;
 			std::vector<std::unique_ptr<Jump>> m_jumps_learned;
@@ -338,6 +341,9 @@ namespace VU1Jit
 			bool m_selftest_done = false;
 			bool m_usable = false;
 			bool m_out_of_memory_once = false;
+			bool m_block_check = false;
+			bool m_exit_stats = false;
+			u64 m_merge_exits = 1024;
 
 			TimingOracle m_oracle;
 			std::unique_ptr<RunState> m_ls_start;
@@ -394,6 +400,9 @@ namespace VU1Jit
 
 	ThreadState::ThreadState()
 	{
+		m_block_check = std::getenv("VU1JIT_BLOCKCHECK") != nullptr;
+		m_exit_stats = std::getenv("VU1JIT_EXITS") != nullptr;
+		m_merge_exits = MergeExits();
 		StateRegistry& r = GetRegistry();
 		std::unique_lock lock(r.mutex);
 		r.states.push_back(this);
@@ -480,6 +489,7 @@ namespace VU1Jit
 		m_merged_entries.clear();
 		for (std::vector<Program*>& list : m_by_pc)
 			list.clear();
+		m_clean_by_pc.fill(nullptr);
 		m_flushes++;
 		m_epoch++;
 		CpuWasmVU1.SetCommittedCache(0);
@@ -542,6 +552,7 @@ namespace VU1Jit
 					m->mismatch = false;
 				}
 			}
+			m_clean_by_pc.fill(nullptr);
 			m_epoch++;
 		}
 		return true;
@@ -549,6 +560,8 @@ namespace VU1Jit
 
 	void ThreadState::Drop(Program* p)
 	{
+		if (m_clean_by_pc[p->pc >> 3] == p)
+			m_clean_by_pc[p->pc >> 3] = nullptr;
 		std::vector<Program*>& list = m_by_pc[p->pc >> 3];
 		const auto it = std::find(list.begin(), list.end(), p);
 		if (it != list.end())
@@ -579,6 +592,16 @@ namespace VU1Jit
 
 	Program* ThreadState::FindCurrent(u32 pc)
 	{
+		if (IsCleanPipeline(VU1))
+		{
+			if (Program* p = m_clean_by_pc[pc >> 3])
+				return p;
+			static constexpr Signature kCleanSig = {};
+			Program* p = Find(pc, kCleanSig);
+			if (p && !p->module->needs_compare && !p->module->mismatch)
+				m_clean_by_pc[pc >> 3] = p;
+			return p;
+		}
 		Signature sig;
 		if (DeriveSignature(VU1, &sig) != Refusal::None)
 		{
@@ -721,6 +744,7 @@ namespace VU1Jit
 		m->programs = 0;
 		m->chain_exits = 0;
 		m->generation = generation;
+		m->merge_at = (generation < MAX_MERGES && ChainingEnabled()) ? (m_merge_exits << (2 * generation)) : ~u64(0);
 		m->jump_targets = 0; // after the load below, which may flush the learned targets
 		for (const BlockExit& x : cm.exits)
 			m->exits.push_back(ExitSlot{x});
@@ -778,6 +802,7 @@ namespace VU1Jit
 			p->runs = 0;
 			raw->programs++;
 			list.insert(list.begin(), p.get());
+			m_clean_by_pc[b.pc >> 3] = nullptr;
 			if (k == 0)
 				entry = p.get();
 			m_programs.push_back(std::move(p));
@@ -874,6 +899,7 @@ namespace VU1Jit
 				source.roots.push_back(root);
 		}
 		old->generation = MAX_MERGES;
+		old->merge_at = ~u64(0);
 		if (!CompileModule(1, pc, sig, source, &cm))
 			return;
 		const Program* entry = Install(cm, true, generation);
@@ -1014,16 +1040,16 @@ namespace VU1Jit
 				continue;
 			}
 
-			static const bool block_check = std::getenv("VU1JIT_BLOCKCHECK") != nullptr;
-			if (block_check && !m_ls_start)
+			const bool block_check = m_block_check;
+			if (block_check && !m_ls_start) [[unlikely]]
 			{
 				m_ls_start = std::make_unique<RunState>();
 				m_ls_jit = std::make_unique<RunState>();
 				m_ls_ref = std::make_unique<RunState>();
 			}
-			if (block_check)
+			if (block_check) [[unlikely]]
 				CaptureRunState(m_ls_start.get());
-			if (g_trace)
+			if (g_trace) [[unlikely]]
 			{
 				Console.WriteLn(fmt::format("  block {:#06x} sig {} cycle {} status {:#x} mac {:#x}", p->pc, p->sig.ToString(), VU1.cycle,
 					VU1.VI[REG_STATUS_FLAG].UL, VU1.VI[REG_MAC_FLAG].UL));
@@ -1035,14 +1061,14 @@ namespace VU1Jit
 				}
 			}
 			const ExitSlot* xs = Run(p);
-			if (!xs)
+			if (!xs) [[unlikely]]
 				break;
 			const BlockExit& x = xs->x;
-			if (g_trace)
+			if (g_trace) [[unlikely]]
 				Console.WriteLn(fmt::format("  -> exit {} kind {} reason {} instrs {} tpc {:#x} cycle {} status {:#x} mac {:#x}",
 					static_cast<int>(xs - p->module->exits.data()), static_cast<int>(x.kind), static_cast<int>(x.reason), m_run_instrs,
 					VU1.VI[REG_TPC].UL, VU1.cycle, VU1.VI[REG_STATUS_FLAG].UL, VU1.VI[REG_MAC_FLAG].UL));
-			if (block_check)
+			if (block_check) [[unlikely]]
 			{
 				// Debugging: the same instructions on the interpreter from the same state, compared by the contract.
 				CaptureRunState(m_ls_jit.get());
@@ -1086,13 +1112,15 @@ namespace VU1Jit
 			if (x.chain)
 			{
 				ExitSlot& slot = const_cast<ExitSlot&>(*xs);
-				const u32 tpc = VU1.VI[REG_TPC].UL & VU1_PROGMASK;
+				const u32 target = VU1.VI[REG_TPC].UL;
+				const u32 tpc = target & VU1_PROGMASK;
 				Module* m = p->module;
-				if (x.dynamic_tpc)
+				const bool dynamic = x.dynamic_tpc;
+				const bool dyn_hit = dynamic && slot.dyn_next && slot.dyn_epoch == m_epoch && slot.dyn_target == target;
+				if (dynamic)
 				{
 					m_jumps++;
-					static const bool exit_stats = std::getenv("VU1JIT_EXITS") != nullptr;
-					if (exit_stats)
+					if (m_exit_stats) [[unlikely]]
 					{
 						auto it = std::find_if(slot.targets.begin(), slot.targets.end(), [tpc](const auto& t) { return t.first == tpc; });
 						if (it != slot.targets.end())
@@ -1100,54 +1128,51 @@ namespace VU1Jit
 						else if (slot.targets.size() < 8)
 							slot.targets.emplace_back(tpc, 1);
 					}
-					// Learning (section 6.4): the target as generated code would compare it.
-					if (!slot.jump)
-						slot.jump = FindJump(m->ranges[x.block].start, m->sigs[x.block], true);
-					const u32 target = VU1.VI[REG_TPC].UL;
-					std::vector<u32>& targets = slot.jump->targets;
-					if (targets.size() < MAX_JUMP_TARGETS && std::find(targets.begin(), targets.end(), target) == targets.end())
-						targets.push_back(target);
+					if (!dyn_hit)
+					{
+						// Learning (section 6.4): the target as generated code would compare it.
+						if (!slot.jump)
+							slot.jump = FindJump(m->ranges[x.block].start, m->sigs[x.block], true);
+						std::vector<u32>& targets = slot.jump->targets;
+						if (targets.size() < MAX_JUMP_TARGETS && std::find(targets.begin(), targets.end(), target) == targets.end())
+							targets.push_back(target);
+					}
 				}
 				// A module that often leaves for another one is compiled again with every block it reaches, its jumps'
 				// learned targets included; the exits after that go to the new module.
-				const Signature sig = x.sig;
-				const bool dynamic = x.dynamic_tpc;
-				bool merged = false;
-				if (++m->chain_exits >= (MergeExits() << (2 * m->generation)))
+				if (++m->chain_exits >= m->merge_at) [[unlikely]]
 				{
 					m->chain_exits = 0; // tested again after as many exits
 					if (WantsMerge(m))
 					{
-						Merge(m); // p, xs and x may be gone
-						merged = true;
+						const Signature sig = x.sig; // Merge may drop the module x belongs to
+						Merge(m);
+						next = Find(tpc, sig);
+						continue;
 					}
 				}
-				if (merged)
-				{
-					next = Find(tpc, sig);
-				}
+				if (dyn_hit)
+					next = slot.dyn_next;
 				else if (dynamic)
 				{
-					if (slot.dyn_next && slot.dyn_epoch == m_epoch && slot.dyn_tpc == tpc)
-						next = slot.dyn_next;
-					else
+					const Signature sig = x.sig;
+					const u64 flushes = m_flushes, dropped = m_dropped;
+					next = Find(tpc, sig);
+					if (m_flushes == flushes && m_dropped == dropped)
 					{
-						const u64 flushes = m_flushes, dropped = m_dropped;
-						next = Find(tpc, sig);
-						if (m_flushes == flushes && m_dropped == dropped)
-						{
-							slot.dyn_tpc = tpc;
-							slot.dyn_next = next;
-							slot.dyn_epoch = m_epoch;
-						}
+						slot.dyn_tpc = tpc;
+						slot.dyn_target = target;
+						slot.dyn_next = next;
+						slot.dyn_epoch = m_epoch;
 					}
 				}
 				else if (slot.next && slot.next_epoch == m_epoch)
 					next = slot.next;
 				else
 				{
+					const Signature sig = x.sig;
 					const u64 flushes = m_flushes, dropped = m_dropped;
-					next = Find(tpc, x.sig);
+					next = Find(tpc, sig);
 					// Find may flush the cache or drop this exit's module: remember the link only if it did neither.
 					if (m_flushes == flushes && m_dropped == dropped)
 					{
