@@ -124,7 +124,7 @@ namespace
 			CACHE_LOG("Write back at %zx", target);
 			if (tag.isValidPFN())
 			{
-				*reinterpret_cast<CacheData*>(target) = data;
+				std::memcpy(reinterpret_cast<void*>(target), &data, sizeof(data));
 #ifdef ARCH_WASM
 				CodeWrites::NoteSmall(reinterpret_cast<void*>(target), sizeof(data));
 #endif
@@ -270,7 +270,7 @@ static int getFreeCache(u32 mem, int* way, bool validPFN)
 	return setIdx;
 }
 
-template <bool Write, int Bytes>
+template <bool Write, bool Align16>
 void* prepareCacheAccess(u32 mem, int* way, int* idx, bool validPFN = true)
 {
 	*way = 0;
@@ -278,18 +278,30 @@ void* prepareCacheAccess(u32 mem, int* way, int* idx, bool validPFN = true)
 	CacheLine line = cache.lineAt(*idx, *way);
 	if (Write)
 		line.tag.setDirty();
-	u32 aligned = mem & ~(Bytes - 1);
-	return &line.data.bytes[aligned & 0x3f];
+	const u32 offset = Align16 ? (mem & 0x30u) : (mem & 0x3fu);
+	return &line.data.bytes[offset];
 }
 
 template <typename Int>
 void writeCache(u32 mem, Int value, bool validPFN)
 {
+	if constexpr (sizeof(Int) > 1)
+	{
+		if ((mem & 0x3fu) + sizeof(Int) > 64u) [[unlikely]]
+		{
+			u8 bytes[sizeof(Int)];
+			std::memcpy(bytes, &value, sizeof(Int));
+			for (size_t i = 0; i < sizeof(Int); ++i)
+				writeCache8(mem + static_cast<u32>(i), bytes[i], validPFN);
+			return;
+		}
+	}
+
 	int way, idx;
-	void* addr = prepareCacheAccess<true, sizeof(Int)>(mem, &way, &idx, validPFN);
+	void* addr = prepareCacheAccess<true, false>(mem, &way, &idx, validPFN);
 
 	CACHE_LOG("writeCache%d %8.8x adding to %d, way %d, value %llx", 8 * sizeof(value), mem, idx, way, value);
-	*reinterpret_cast<Int*>(addr) = value;
+	std::memcpy(addr, &value, sizeof(Int));
 }
 
 void writeCache8(u32 mem, u8 value, bool validPFN)
@@ -315,19 +327,33 @@ void writeCache64(u32 mem, const u64 value, bool validPFN)
 void writeCache128(u32 mem, const mem128_t* value, bool validPFN)
 {
 	int way, idx;
-	void* addr = prepareCacheAccess<true, sizeof(mem128_t)>(mem, &way, &idx, validPFN);
+	void* addr = prepareCacheAccess<true, true>(mem, &way, &idx, validPFN);
 
 	CACHE_LOG("writeCache128 %8.8x adding to %d, way %x, lo %llx, hi %llx", mem, idx, way, value->lo, value->hi);
-	*reinterpret_cast<mem128_t*>(addr) = *value;
+	std::memcpy(addr, value, sizeof(mem128_t));
 }
 
 template <typename Int>
 Int readCache(u32 mem, bool validPFN)
 {
-	int way, idx;
-	void* addr = prepareCacheAccess<false, sizeof(Int)>(mem, &way, &idx, validPFN);
+	if constexpr (sizeof(Int) > 1)
+	{
+		if ((mem & 0x3fu) + sizeof(Int) > 64u) [[unlikely]]
+		{
+			u8 bytes[sizeof(Int)];
+			for (size_t i = 0; i < sizeof(Int); ++i)
+				bytes[i] = readCache8(mem + static_cast<u32>(i), validPFN);
+			Int value;
+			std::memcpy(&value, bytes, sizeof(Int));
+			return value;
+		}
+	}
 
-	Int value = *reinterpret_cast<Int*>(addr);
+	int way, idx;
+	void* addr = prepareCacheAccess<false, false>(mem, &way, &idx, validPFN);
+
+	Int value;
+	std::memcpy(&value, addr, sizeof(Int));
 	CACHE_LOG("readCache%d %8.8x from %d, way %d, value %llx", 8 * sizeof(value), mem, idx, way, value);
 	return value;
 }
@@ -356,7 +382,7 @@ u64 readCache64(u32 mem, bool validPFN)
 RETURNS_R128 readCache128(u32 mem, bool validPFN)
 {
 	int way, idx;
-	void* addr = prepareCacheAccess<false, sizeof(mem128_t)>(mem, &way, &idx, validPFN);
+	void* addr = prepareCacheAccess<false, true>(mem, &way, &idx, validPFN);
 	r128 value = r128_load(addr);
 	u64* vptr = reinterpret_cast<u64*>(&value);
 	CACHE_LOG("readCache128 %8.8x from %d, way %d, lo %llx, hi %llx", mem, idx, way, vptr[0], vptr[1]);

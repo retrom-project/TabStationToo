@@ -514,15 +514,10 @@ void DSRLV(){ if (!_Rd_) return; cpuRegs.GPR.r[_Rd_].UD[0] = (u64)(cpuRegs.GPR.r
 //    exceptions, since the lower bits of the address are used to determine the portions
 //    of the address/register operations.
 
-__noinline static void RaiseAddressError(u32 addr, bool store)
-{
-	const std::string message(fmt::format("Address Error, addr=0x{:x} [{}]", addr, store ? "store" : "load"));
-
-	// TODO: This doesn't actually get raised in the CPU yet.
-	Console.Error(message);
-
-	Cpu->CancelInstruction();
-}
+//  * Match desktop PCSX2 x86-64 dynarec behavior on unaligned LH/LHU/LW/LWU/LD/SH/SW/SD
+//    (and COP1 LWC1/SWC1): execute the unaligned memory access via vtlb_memRead/Write<T>
+//    instead of cancelling the instruction (which left destination registers stale and
+//    leaked cpuRegs.branch in taken branch delay slots).
 
 static __fi void CheckCounterReadEvent(u32 addr)
 {
@@ -571,9 +566,6 @@ void LH()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
 
-	if (addr & 1) [[unlikely]]
-		RaiseAddressError(addr, false);
-
 	s16 temp = memRead16(addr);
 
 	if (!_Rt_) return;
@@ -585,9 +577,6 @@ void LH()
 void LHU()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
-
-	if (addr & 1) [[unlikely]]
-		RaiseAddressError(addr, false);
 
 	u16 temp = memRead16(addr);
 
@@ -601,9 +590,6 @@ void LW()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
 
-	if (addr & 3) [[unlikely]]
-		RaiseAddressError(addr, false);
-
 	u32 temp = memRead32(addr);
 
 	if (!_Rt_) return;
@@ -615,9 +601,6 @@ void LW()
 void LWU()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
-
-	if (addr & 3) [[unlikely]]
-		RaiseAddressError(addr, false);
 
 	u32 temp = memRead32(addr);
 
@@ -702,10 +685,7 @@ static GPR_reg* gpr_GetWritePtr( uint gpr )
 
 void LD()
 {
-    s32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
-
-	if (addr & 7) [[unlikely]]
-		RaiseAddressError(addr, false);
+	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
 
 	if (!_Rt_) return;
 
@@ -768,9 +748,6 @@ void SH()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
 
-	if (addr & 1) [[unlikely]]
-		RaiseAddressError(addr, true);
-
 	memWrite16(addr, cpuRegs.GPR.r[_Rt_].US[0]);
 }
 
@@ -778,10 +755,7 @@ void SW()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
 
-	if (addr & 3) [[unlikely]]
-		RaiseAddressError(addr, true);
-
-  memWrite32(addr, cpuRegs.GPR.r[_Rt_].UL[0]);
+	memWrite32(addr, cpuRegs.GPR.r[_Rt_].UL[0]);
 }
 
 static const u32 SWL_MASK[4] = { 0xffffff00, 0xffff0000, 0xff000000, 0x00000000 };
@@ -835,10 +809,7 @@ void SD()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
 
-	if (addr & 7) [[unlikely]]
-		RaiseAddressError(addr, true);
-
-    memWrite64(addr,cpuRegs.GPR.r[_Rt_].UD[0]);
+	memWrite64(addr, cpuRegs.GPR.r[_Rt_].UD[0]);
 }
 
 static const u64 SDL_MASK[8] =

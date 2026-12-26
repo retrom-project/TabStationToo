@@ -174,6 +174,20 @@ template <typename DataType>
 DataType vtlb_memRead(u32 addr)
 {
 	static const uint DataSize = sizeof(DataType) * 8;
+
+	if constexpr (sizeof(DataType) > 1)
+	{
+		if ((addr & VTLB_PAGE_MASK) + sizeof(DataType) > VTLB_PAGE_SIZE) [[unlikely]]
+		{
+			u8 bytes[sizeof(DataType)];
+			for (size_t i = 0; i < sizeof(DataType); ++i)
+				bytes[i] = vtlb_memRead<mem8_t>(addr + static_cast<u32>(i));
+			DataType value;
+			std::memcpy(&value, bytes, sizeof(DataType));
+			return value;
+		}
+	}
+
 	auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
 
 	if (!vmv.isHandler(addr))
@@ -202,11 +216,30 @@ DataType vtlb_memRead(u32 addr)
 			}
 		}
 
-		return *reinterpret_cast<DataType*>(vmv.assumePtr(addr));
+		DataType value;
+		std::memcpy(&value, reinterpret_cast<const void*>(vmv.assumePtr(addr)), sizeof(DataType));
+		return value;
 	}
 
 	//has to: translate, find function, call function
 	u32 paddr = vmv.assumeHandlerGetPAddr(addr);
+	if constexpr (sizeof(DataType) > 1)
+	{
+		if ((paddr & (sizeof(DataType) - 1)) != 0) [[unlikely]]
+		{
+			const vtlbHandler hid = vmv.assumeHandlerGetID();
+			if (hid != UnmappedVirtHandler && hid != UnmappedPhyHandler && hid != DefaultPhyHandler)
+			{
+				auto* const read8 = vmv.assumeHandler<8, false>();
+				u8 bytes[sizeof(DataType)];
+				for (size_t i = 0; i < sizeof(DataType); ++i)
+					bytes[i] = read8(paddr + static_cast<u32>(i));
+				DataType value;
+				std::memcpy(&value, bytes, sizeof(DataType));
+				return value;
+			}
+		}
+	}
 	//Console.WriteLn("Translated 0x%08X to 0x%08X", addr,paddr);
 	//return reinterpret_cast<TemplateHelper<DataSize,false>::HandlerType*>(vtlbdata.RWFT[TemplateHelper<DataSize,false>::sidx][0][hand])(paddr,data);
 
@@ -257,6 +290,18 @@ void vtlb_memWrite(u32 addr, DataType data)
 {
 	static const uint DataSize = sizeof(DataType) * 8;
 
+	if constexpr (sizeof(DataType) > 1)
+	{
+		if ((addr & VTLB_PAGE_MASK) + sizeof(DataType) > VTLB_PAGE_SIZE) [[unlikely]]
+		{
+			u8 bytes[sizeof(DataType)];
+			std::memcpy(bytes, &data, sizeof(DataType));
+			for (size_t i = 0; i < sizeof(DataType); ++i)
+				vtlb_memWrite<mem8_t>(addr + static_cast<u32>(i), bytes[i]);
+			return;
+		}
+	}
+
 	auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
 
 	if (!vmv.isHandler(addr))
@@ -283,15 +328,32 @@ void vtlb_memWrite(u32 addr, DataType data)
 			}
 		}
 
-		*reinterpret_cast<DataType*>(vmv.assumePtr(addr)) = data;
+		void* const ptr = reinterpret_cast<void*>(vmv.assumePtr(addr));
+		std::memcpy(ptr, &data, sizeof(DataType));
 #ifdef ARCH_WASM
-		CodeWrites::NoteSmall(reinterpret_cast<void*>(vmv.assumePtr(addr)), sizeof(DataType));
+		CodeWrites::NoteSmall(ptr, sizeof(DataType));
 #endif
 	}
 	else
 	{
 		//has to: translate, find function, call function
 		u32 paddr = vmv.assumeHandlerGetPAddr(addr);
+		if constexpr (sizeof(DataType) > 1)
+		{
+			if ((paddr & (sizeof(DataType) - 1)) != 0) [[unlikely]]
+			{
+				const vtlbHandler hid = vmv.assumeHandlerGetID();
+				if (hid != UnmappedVirtHandler && hid != UnmappedPhyHandler && hid != DefaultPhyHandler)
+				{
+					auto* const write8 = vmv.assumeHandler<8, true>();
+					u8 bytes[sizeof(DataType)];
+					std::memcpy(bytes, &data, sizeof(DataType));
+					for (size_t i = 0; i < sizeof(DataType); ++i)
+						write8(paddr + static_cast<u32>(i), bytes[i]);
+					return;
+				}
+			}
+		}
 		//Console.WriteLn("Translated 0x%08X to 0x%08X", addr,paddr);
 		return vmv.assumeHandler<sizeof(DataType) * 8, true>()(paddr, data);
 	}
@@ -626,7 +688,7 @@ static void vtlbUnmappedPWriteSm(u32 addr, OperandType data) {
 		}
 	}
 }
-static void TAKES_R128 vtlbUnmappedPWriteLg(u32 addr, r128 data) { vtlb_BusError(addr, 1); if (!CHECK_EEREC && CHECK_CACHE && CheckCache(addr)) { writeCache128(addr, reinterpret_cast<mem128_t*>(&data) /*Safe??*/, false); }}
+static void TAKES_R128 vtlbUnmappedPWriteLg(u32 addr, r128 data) { vtlb_BusError(addr, 1); if (!CHECK_EEREC && CHECK_CACHE && CheckCache(addr)) { alignas(16) const u128 r = r128_to_u128(data); writeCache128(addr, &r, false); }}
 // clang-format on
 
 // --------------------------------------------------------------------------------------
