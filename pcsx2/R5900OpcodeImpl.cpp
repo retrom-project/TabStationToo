@@ -524,6 +524,27 @@ __noinline static void RaiseAddressError(u32 addr, bool store)
 	Cpu->CancelInstruction();
 }
 
+static __fi void CheckCounterReadEvent(u32 addr)
+{
+	// Force event test on EE counter read to improve read + interrupt syncing. Namely ESPN Games.
+	// In a taken branch delay slot, defer the event test to the branch's immediate intBranchTest()
+	// after the target PC is committed; running intEventTest() while cpuRegs.branch != 0 would
+	// deliver an interrupt with EPC pointing at the delay slot (pc - 4 after pre-increment) and
+	// clear cpuRegs.branch, dropping the pending branch.
+	if ((addr & 0xFFFFE000) == 0x10000000)
+	{
+		if (cpuRegs.branch)
+		{
+			cpuSetEvent();
+		}
+		else
+		{
+			intUpdateCPUCycles();
+			intEventTest();
+		}
+	}
+}
+
 void LB()
 {
 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
@@ -532,12 +553,7 @@ void LB()
 	if (!_Rt_) return;
 	cpuRegs.GPR.r[_Rt_].SD[0] = temp;
 
-	// Force event test on EE counter read to improve read + interrupt syncing. Namely ESPN Games.
-	if ((addr & 0xFFFFE000) == 0x10000000)
-	{
-		intUpdateCPUCycles();
-		intEventTest();
-	}
+	CheckCounterReadEvent(addr);
 }
 
 void LBU()
@@ -548,12 +564,7 @@ void LBU()
 	if (!_Rt_) return;
 	cpuRegs.GPR.r[_Rt_].UD[0] = temp;
 
-	// Force event test on EE counter read to improve read + interrupt syncing. Namely ESPN Games.
-	if ((addr & 0xFFFFE000) == 0x10000000)
-	{
-		intUpdateCPUCycles();
-		intEventTest();
-	}
+	CheckCounterReadEvent(addr);
 }
 
 void LH()
@@ -568,12 +579,7 @@ void LH()
 	if (!_Rt_) return;
 	cpuRegs.GPR.r[_Rt_].SD[0] = temp;
 
-	// Force event test on EE counter read to improve read + interrupt syncing. Namely ESPN Games.
-	if ((addr & 0xFFFFE000) == 0x10000000)
-	{
-		intUpdateCPUCycles();
-		intEventTest();
-	}
+	CheckCounterReadEvent(addr);
 }
 
 void LHU()
@@ -588,12 +594,7 @@ void LHU()
 	if (!_Rt_) return;
 	cpuRegs.GPR.r[_Rt_].UD[0] = temp;
 
-	// Force event test on EE counter read to improve read + interrupt syncing. Namely ESPN Games.
-	if ((addr & 0xFFFFE000) == 0x10000000)
-	{
-		intUpdateCPUCycles();
-		intEventTest();
-	}
+	CheckCounterReadEvent(addr);
 }
 
 void LW()
@@ -608,12 +609,7 @@ void LW()
 	if (!_Rt_) return;
 	cpuRegs.GPR.r[_Rt_].SD[0] = (s32)temp;
 
-	// Force event test on EE counter read to improve read + interrupt syncing. Namely ESPN Games.
-	if ((addr & 0xFFFFE000) == 0x10000000)
-	{
-		intUpdateCPUCycles();
-		intEventTest();
-	}
+	CheckCounterReadEvent(addr);
 }
 
 void LWU()
