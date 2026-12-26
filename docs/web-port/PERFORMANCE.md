@@ -183,6 +183,23 @@ simpler distant figures), so each row compares one version with itself.
   function design instead. Each step checked with state hashes.
 - **GTA San Andreas in the page** after the limiter change: the owner's recording shows 99.3 % on
   average in gameplay, with EE-bound dips to 81-89 % at the start of the game.
+- **Native ChopZero VU0/COP2, VU0/VU1 dispatch fast paths, native EFU, and EEJit VCALLMS/Cop2Run sync**
+  (2026-12-26, `02cb93e`, `fff4145`, `44b9eb9`; headless `-renderer null -unlimited`, steady state frames 200-600,
+  median of uncontended runs):
+  - Shared bit-exact WASM SIMD128/scalar ChopZero emitters (`WasmVuChop.h`, standard `f64x2`/`f64`, no relaxed SIMD)
+    re-enabled `VU0Jit` and `EEJit` COP2 FP/ITOF for `VuAddSubHack + ChopZero` games (with zero cost on VU1 and
+    other games), plus native `MMI::PINTEH`.
+  - Inlined `NormalizeRings()` (skipping dead pipe copies on empty rings) and `ApplyExit()` (clean-pipe fast path),
+    added O(1) `m_clean_by_pc[]` caches in `VU0Jit`/`VU1Jit`, relaxed-load-guarded `TakeFlushRequest()`, hoisted
+    `VU1Jit::Dispatch()` env-flag static guards and cached dynamic jump targets, and emitted VU EFU ops (`ESADD`,
+    `ERSADD`, `ELENG`, `ERLENG`, `ESUM`, `ERCPR`, `ESQRT`, `ERSQRT`) natively.
+  - Emitted `VCALLMS`/`VCALLMSR` natively in `EEJit` without GPR writeback/invalidation and synchronized VU0 inline
+    on interlocked `EmitCop2Run` entries instead of aborting the block to the dispatcher.
+  - Measured steady-state speedups (headless, Node 24 / V8 13.6): Star Ocean 3 DC (`SLPM-65438`, Hyda IV 3D lobby)
+    `61.1% → 151.9-154.8%` (`36.6 → 91.1-92.8 VPS`, wall `17.57s → 7.90-8.08s`, `2.49x`); Valkyrie Profile 2
+    (`SLPM-66419`) `127.0% → 200.0-203.1%` (`76.1 → 119.9-121.8 VPS`, wall `8.44s → 5.79-5.89s`, `1.58x`); Shadow of
+    the Colossus (`SCAJ-20146`, VU1-bound) `87.8% → 94.2%` (`52.7 → 56.5 VPS`, wall `12.79s → 11.60s`, `+7.3%`);
+    Silent Hill 2 (`199.2% → 196.3-199.1%`) and God of War 1 (`279.4% → 277.0-280.1%`, wall `5.18s → 5.18s`) neutral.
 
 ## Tried and dropped
 
