@@ -66,6 +66,7 @@ namespace VU0Jit
 			WasmJit::LoadedFunction fn;
 			std::vector<ExitSlot> exits;
 			u32 programs; // its blocks still listed: it is released with the last one
+			u32 mod_idx = 0;
 		};
 
 		// A block of a module, listed per PC: the dispatcher can start the module's function there.
@@ -76,6 +77,7 @@ namespace VU0Jit
 			Module* module;
 			u32 index; // the block's index in the module
 			u32 need; // CompiledModule::Block::last_start: first_need with slices, the last start without
+			u32 prog_idx = 0;
 		};
 
 		static constexpr u32 NUM_PCS = VU0_PROGSIZE / 8;
@@ -104,6 +106,7 @@ namespace VU0Jit
 			void Drop(Program* p);
 
 			std::array<std::vector<Program*>, NUM_PCS> m_by_pc; // most recently used first
+			std::array<Program*, NUM_PCS> m_clean_by_pc = {}; // direct O(1) cache for all-empty pipeline entries
 			std::vector<std::unique_ptr<Program>> m_programs;
 			std::vector<std::unique_ptr<Module>> m_modules;
 			u32 m_epoch = 1;
@@ -112,6 +115,7 @@ namespace VU0Jit
 			uptr m_key_micro = 0;
 			bool m_key_overflow = false;
 			bool m_key_hack = false;
+			bool m_key_chop = false;
 
 			std::unique_ptr<RunState> m_ls_start, m_ls_jit, m_ls_ref;
 			u64 m_ls_runs = 0, m_ls_diffs = 0;
@@ -140,20 +144,37 @@ namespace VU0Jit
 		m_programs.clear();
 		for (auto& l : m_by_pc)
 			l.clear();
+		m_clean_by_pc.fill(nullptr);
 		m_epoch++;
 		m_flushes++;
 	}
 
 	void State::Drop(Program* p)
 	{
+		if (m_clean_by_pc[p->pc >> 3] == p)
+			m_clean_by_pc[p->pc >> 3] = nullptr;
 		auto& list = m_by_pc[p->pc >> 3];
-		list.erase(std::find(list.begin(), list.end(), p));
+		const auto it = std::find(list.begin(), list.end(), p);
+		if (it != list.end())
+			list.erase(it);
 		Module* m = p->module;
-		m_programs.erase(std::find_if(m_programs.begin(), m_programs.end(), [p](const auto& q) { return q.get() == p; }));
+		const u32 pidx = p->prog_idx;
+		if (pidx + 1 < m_programs.size())
+		{
+			m_programs[pidx] = std::move(m_programs.back());
+			m_programs[pidx]->prog_idx = pidx;
+		}
+		m_programs.pop_back();
 		if (--m->programs == 0)
 		{
 			WasmJit::Unload(&m->fn);
-			m_modules.erase(std::find_if(m_modules.begin(), m_modules.end(), [m](const auto& q) { return q.get() == m; }));
+			const u32 midx = m->mod_idx;
+			if (midx + 1 < m_modules.size())
+			{
+				m_modules[midx] = std::move(m_modules.back());
+				m_modules[midx]->mod_idx = midx;
+			}
+			m_modules.pop_back();
 		}
 		m_epoch++;
 	}
@@ -226,6 +247,7 @@ namespace VU0Jit
 			m_blocks += cm.blocks.size();
 		}
 		Module* raw = m.get();
+		raw->mod_idx = static_cast<u32>(m_modules.size());
 		m_modules.push_back(std::move(m));
 
 		// Every block is an entry for the dispatcher, the module's entry block first (blocks of the module are always
@@ -247,8 +269,10 @@ namespace VU0Jit
 			p->module = raw;
 			p->index = k;
 			p->need = b.last_start;
+			p->prog_idx = static_cast<u32>(m_programs.size());
 			raw->programs++;
 			list.insert(list.begin(), p.get());
+			m_clean_by_pc[b.pc >> 3] = nullptr;
 			if (k == 0)
 				entry = p.get();
 			m_programs.push_back(std::move(p));
@@ -290,10 +314,25 @@ namespace VU0Jit
 			bool refused = false;
 			if (!force_step && !p && !pending)
 			{
-				Signature sig;
-				refused = DeriveSignature(VU0, &sig) != Refusal::None;
-				if (!refused)
-					p = Find(VU0.VI[REG_TPC].UL & VU0_PROGMASK, sig);
+				const u32 pc = VU0.VI[REG_TPC].UL & VU0_PROGMASK;
+				if (IsCleanPipeline(VU0))
+				{
+					p = m_clean_by_pc[pc >> 3];
+					if (!p) [[unlikely]]
+					{
+						static constexpr Signature kCleanSig = {};
+						p = Find(pc, kCleanSig);
+						if (p && !p->module->needs_compare)
+							m_clean_by_pc[pc >> 3] = p;
+					}
+				}
+				else
+				{
+					Signature sig;
+					refused = DeriveSignature(VU0, &sig) != Refusal::None;
+					if (!refused)
+						p = Find(pc, sig);
+				}
 			}
 			const bool loaded = p && p->module->fn.IsLoaded();
 			// With slices, the block's code stops where the slice ends; without, the whole block must fit.
@@ -355,13 +394,16 @@ namespace VU0Jit
 			if (x.chain)
 			{
 				const u32 tpc = VU0.VI[REG_TPC].UL & VU0_PROGMASK;
-				const Signature sig = x.sig; // Find may drop the module x belongs to
 				if (x.dynamic_tpc)
+				{
+					const Signature sig = x.sig; // Find may drop the module x belongs to
 					next = Find(tpc, sig);
+				}
 				else if (slot.next && slot.next_epoch == m_epoch)
 					next = slot.next;
 				else
 				{
+					const Signature sig = x.sig;
 					const u32 epoch = m_epoch;
 					next = Find(tpc, sig);
 					if (m_epoch == epoch) // nothing was compiled, dropped or flushed: the slot is still there
@@ -396,22 +438,27 @@ namespace VU0Jit
 
 	void State::Execute(u32 cycles)
 	{
-		// Settings generated code depends on (VU1JitEmit.cpp): both overflow clamps, the ADDi hack, the memory.
+		// Settings generated code depends on (VU1JitEmit.cpp): both overflow clamps, the ADDi hack, ChopZero mode,
+		// and the micro memory pointer.
 		if (!EmuConfig.Cpu.Recompiler.vu0Overflow || !EmuConfig.Cpu.Recompiler.vu1Overflow || !m_usable)
 			return CpuIntVU0.Execute(cycles);
+		const bool chop = EmuConfig.Gamefixes.VuAddSubHack &&
+			EmuConfig.Cpu.VU0FPCR.GetRoundMode() == FPRoundMode::ChopZero;
 		if (m_key_micro != reinterpret_cast<uptr>(VU0.Micro) || m_key_overflow != EmuConfig.Cpu.Recompiler.vu0Overflow ||
-			m_key_hack != EmuConfig.Gamefixes.VuAddSubHack)
+			m_key_hack != EmuConfig.Gamefixes.VuAddSubHack || m_key_chop != chop)
 		{
 			Flush();
 			m_key_micro = reinterpret_cast<uptr>(VU0.Micro);
 			m_key_overflow = EmuConfig.Cpu.Recompiler.vu0Overflow;
 			m_key_hack = EmuConfig.Gamefixes.VuAddSubHack;
+			m_key_chop = chop;
 		}
 		if (m_dirty)
 		{
 			m_dirty = false;
 			for (auto& m : m_modules)
 				m->needs_compare = true;
+			m_clean_by_pc.fill(nullptr);
 			m_epoch++;
 		}
 		if (s_lockstep)

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/TabStationToo",
+  "defaultBranch": "retrom/gd76ba9ff3e94",
+  "upstreamMirrorBranch": "wasm",
+  "upstreams": [
+    {
+      "role": "pcsx2-wasm",
+      "repository": "https://github.com/TabStationToo/TabStationToo",
+      "refType": "COMMIT",
+      "ref": "d76ba9ff3e94093e6982408f08329b40cb553141",
+      "commit": "d76ba9ff3e94093e6982408f08329b40cb553141"
+    }
+  ],
+  "releaseTagPattern": "^retrom-core-gd76ba9ff3e94-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "adapterAbi": "pcsx2-host-v1",
+  "releaseAssets": [
+    "LICENSE",
+    "pcsx2-retrom.mjs",
+    "pcsx2-wasm.data",
+    "pcsx2-wasm.js",
+    "pcsx2-wasm.wasm",
+    "rpg-runtime-release.json"
+  ]
+}

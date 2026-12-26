@@ -195,6 +195,10 @@ namespace VU1Jit
 			BlockExit x;
 			Program* next = nullptr; // the block that follows this exit, while next_epoch is current
 			u32 next_epoch = 0;
+			u32 dyn_tpc = ~0u; // inline 1-entry target cache for JR/JALR exits
+			u32 dyn_target = ~0u; // unmasked TPC corresponding to dyn_tpc (already learned in jump->targets)
+			Program* dyn_next = nullptr;
+			u32 dyn_epoch = 0;
 			Jump* jump = nullptr; // a JR/JALR's learned targets, once it went to one
 			u64 count = 0; // times generated code left by it (VU1JIT_EXITS lists the most common)
 			std::vector<std::pair<u32, u64>> targets; // VU1JIT_EXITS: a JR/JALR's targets
@@ -219,9 +223,11 @@ namespace VU1Jit
 			WasmJit::LoadedFunction fn;
 			std::vector<ExitSlot> exits;
 			u32 programs; // its blocks still listed (Program): it is released with the last one
+			u32 mod_idx = 0; // index in ThreadState::m_modules for O(1) swap-and-pop removal
 			// Merging (ThreadState::Merge): exits to other modules since it was compiled, how many times its entry was
 			// recompiled into the module it is, and how many targets its jumps had learned then (JumpTargetCount).
 			u64 chain_exits;
+			u64 merge_at;
 			u32 generation;
 			u32 jump_targets;
 		};
@@ -234,6 +240,7 @@ namespace VU1Jit
 			Module* module;
 			u32 index; // the block's index in the module
 			u32 last_start; // budget test: cycles from the entry to its last instruction
+			u32 prog_idx = 0; // index in ThreadState::m_programs for O(1) swap-and-pop removal
 			u64 runs;
 		};
 
@@ -260,10 +267,15 @@ namespace VU1Jit
 
 		// Section 6.5 (LRU eviction is step 4): the cache is flushed at MAX_MODULES modules or MAX_PROGRAMS blocks listed
 		// (a merged module lists all of its blocks).
-		static constexpr u32 MAX_MODULES = 2000;
-		static constexpr u32 MAX_PROGRAMS = 8192;
+		static constexpr u32 MAX_MODULES = 4000;
+		static constexpr u32 MAX_PROGRAMS = 16384;
 		static constexpr u32 NUM_PCS = VU1_PROGSIZE / 8;
-		static constexpr u32 MAX_VERSIONS_PER_PC = 16; // blocks listed per entry PC (signatures and program versions)
+		static constexpr u32 MAX_VERSIONS_PER_PC = 32; // blocks listed per entry PC (signatures and overlay versions)
+		// 256-byte micro-memory pages cleared at least this many times are treated as streaming overlay slots and
+		// isolated from resident code modules so overlay uploads never invalidate or recompile resident libraries.
+		static constexpr u16 VOLATILE_PAGE_CLEARS = 2;
+		static constexpr u32 VOLATILE_MODULE_BLOCKS = 32;
+		static constexpr u32 VOLATILE_MODULE_INSTRS = 512;
 
 		class ThreadState
 		{
@@ -308,6 +320,7 @@ namespace VU1Jit
 
 			Context m_ctx = {};
 			std::array<std::vector<Program*>, NUM_PCS> m_by_pc; // most recently used first
+			std::array<Program*, NUM_PCS> m_clean_by_pc = {}; // direct O(1) cache for all-empty pipeline entries
 			std::vector<std::unique_ptr<Program>> m_programs;
 			std::vector<std::unique_ptr<Module>> m_modules;
 			std::vector<std::unique_ptr<Jump>> m_jumps_learned;
@@ -323,9 +336,14 @@ namespace VU1Jit
 			u64 m_run_instrs = 0; // instructions the last Run ran
 			SettingsKey m_key = {};
 			u32 m_seen_gen = ~0u;
+			std::array<u16, 64> m_page_clears = {};
+			u64 m_volatile_pages = 0;
 			bool m_selftest_done = false;
 			bool m_usable = false;
 			bool m_out_of_memory_once = false;
+			bool m_block_check = false;
+			bool m_exit_stats = false;
+			u64 m_merge_exits = 1024;
 
 			TimingOracle m_oracle;
 			std::unique_ptr<RunState> m_ls_start;
@@ -382,6 +400,9 @@ namespace VU1Jit
 
 	ThreadState::ThreadState()
 	{
+		m_block_check = std::getenv("VU1JIT_BLOCKCHECK") != nullptr;
+		m_exit_stats = std::getenv("VU1JIT_EXITS") != nullptr;
+		m_merge_exits = MergeExits();
 		StateRegistry& r = GetRegistry();
 		std::unique_lock lock(r.mutex);
 		r.states.push_back(this);
@@ -468,6 +489,7 @@ namespace VU1Jit
 		m_merged_entries.clear();
 		for (std::vector<Program*>& list : m_by_pc)
 			list.clear();
+		m_clean_by_pc.fill(nullptr);
 		m_flushes++;
 		m_epoch++;
 		CpuWasmVU1.SetCommittedCache(0);
@@ -496,6 +518,8 @@ namespace VU1Jit
 		if (CpuWasmVU1.TakeFlushRequest() || key != m_key)
 		{
 			Flush();
+			m_page_clears.fill(0);
+			m_volatile_pages = 0;
 			m_key = key;
 		}
 
@@ -506,6 +530,20 @@ namespace VU1Jit
 		{
 			m_seen_gen = gen;
 			const u64 dirty = CpuWasmVU1.TakeDirtyPages();
+			// Full-memory reloads (>= half of VU1 micro-memory) represent level/mode switches, not streaming overlays.
+			if (__builtin_popcountll(dirty) < 32)
+			{
+				u64 d = dirty;
+				while (d)
+				{
+					const u32 page = static_cast<u32>(__builtin_ctzll(d));
+					d &= d - 1;
+					if (m_page_clears[page] < 0xffff)
+						m_page_clears[page]++;
+					if (m_page_clears[page] >= VOLATILE_PAGE_CLEARS)
+						m_volatile_pages |= u64(1) << page;
+				}
+			}
 			for (std::unique_ptr<Module>& m : m_modules)
 			{
 				if (m->pages & dirty)
@@ -514,6 +552,7 @@ namespace VU1Jit
 					m->mismatch = false;
 				}
 			}
+			m_clean_by_pc.fill(nullptr);
 			m_epoch++;
 		}
 		return true;
@@ -521,15 +560,31 @@ namespace VU1Jit
 
 	void ThreadState::Drop(Program* p)
 	{
+		if (m_clean_by_pc[p->pc >> 3] == p)
+			m_clean_by_pc[p->pc >> 3] = nullptr;
 		std::vector<Program*>& list = m_by_pc[p->pc >> 3];
-		list.erase(std::find(list.begin(), list.end(), p));
+		const auto it = std::find(list.begin(), list.end(), p);
+		if (it != list.end())
+			list.erase(it);
 		Module* m = p->module;
-		m_programs.erase(std::find_if(m_programs.begin(), m_programs.end(), [p](const auto& q) { return q.get() == p; }));
+		const u32 pidx = p->prog_idx;
+		if (pidx + 1 < m_programs.size())
+		{
+			m_programs[pidx] = std::move(m_programs.back());
+			m_programs[pidx]->prog_idx = pidx;
+		}
+		m_programs.pop_back();
 		if (--m->programs == 0)
 		{
 			// Its other blocks are no longer listed: nothing can enter it.
 			WasmJit::Unload(&m->fn);
-			m_modules.erase(std::find_if(m_modules.begin(), m_modules.end(), [m](const auto& q) { return q.get() == m; }));
+			const u32 midx = m->mod_idx;
+			if (midx + 1 < m_modules.size())
+			{
+				m_modules[midx] = std::move(m_modules.back());
+				m_modules[midx]->mod_idx = midx;
+			}
+			m_modules.pop_back();
 		}
 		m_dropped++;
 		m_epoch++;
@@ -537,6 +592,16 @@ namespace VU1Jit
 
 	Program* ThreadState::FindCurrent(u32 pc)
 	{
+		if (IsCleanPipeline(VU1))
+		{
+			if (Program* p = m_clean_by_pc[pc >> 3])
+				return p;
+			static constexpr Signature kCleanSig = {};
+			Program* p = Find(pc, kCleanSig);
+			if (p && !p->module->needs_compare && !p->module->mismatch)
+				m_clean_by_pc[pc >> 3] = p;
+			return p;
+		}
 		Signature sig;
 		if (DeriveSignature(VU1, &sig) != Refusal::None)
 		{
@@ -628,8 +693,21 @@ namespace VU1Jit
 		CompiledModule cm;
 		ModuleSource source;
 		source.known = &Known;
-		source.jump_targets = &JumpTargets;
 		source.ctx = this;
+		const bool entry_volatile = (m_volatile_pages & (u64(1) << (pc >> 8))) != 0;
+		if (entry_volatile)
+		{
+			// Keep overlay slots small and independent of resident libraries and other overlay jump targets.
+			source.allowed_pages = m_volatile_pages;
+			source.jump_targets = nullptr;
+			source.max_blocks = VOLATILE_MODULE_BLOCKS;
+			source.max_instrs = VOLATILE_MODULE_INSTRS;
+		}
+		else
+		{
+			source.allowed_pages = ~m_volatile_pages;
+			source.jump_targets = &JumpTargets;
+		}
 		const bool have_code = CompileModule(1, pc, sig, source, &cm);
 		if (!have_code)
 			cm.blocks.push_back(CompiledModule::Block{pc, sig, 1, 0, true}); // a marker: the interpreter runs its instruction
@@ -666,6 +744,7 @@ namespace VU1Jit
 		m->programs = 0;
 		m->chain_exits = 0;
 		m->generation = generation;
+		m->merge_at = (generation < MAX_MERGES && ChainingEnabled()) ? (m_merge_exits << (2 * generation)) : ~u64(0);
 		m->jump_targets = 0; // after the load below, which may flush the learned targets
 		for (const BlockExit& x : cm.exits)
 			m->exits.push_back(ExitSlot{x});
@@ -698,6 +777,7 @@ namespace VU1Jit
 		// Every block is an entry for the dispatcher, the module's entry block first.
 		Module* raw = m.get();
 		raw->jump_targets = JumpTargetCount(raw);
+		raw->mod_idx = static_cast<u32>(m_modules.size());
 		m_modules.push_back(std::move(m));
 		Program* entry = nullptr;
 		for (u32 k = 0; k < cm.blocks.size(); k++)
@@ -718,9 +798,11 @@ namespace VU1Jit
 			p->module = raw;
 			p->index = k;
 			p->last_start = b.last_start;
+			p->prog_idx = static_cast<u32>(m_programs.size());
 			p->runs = 0;
 			raw->programs++;
 			list.insert(list.begin(), p.get());
+			m_clean_by_pc[b.pc >> 3] = nullptr;
 			if (k == 0)
 				entry = p.get();
 			m_programs.push_back(std::move(p));
@@ -748,6 +830,10 @@ namespace VU1Jit
 	bool ThreadState::WantsMerge(Module* m)
 	{
 		if (m->generation >= MAX_MERGES || !ChainingEnabled())
+			return false;
+		// Never merge modules that touch streaming overlay pages: merging pulls in resident code and causes
+		// repeated full-module invalidation/recompilation whenever an overlay slot rotates.
+		if (m->pages & m_volatile_pages)
 			return false;
 		// A merged module again only for targets its jumps learned since: the rest it could hold, it holds.
 		if (m->generation > 0 && JumpTargetCount(m) <= m->jump_targets)
@@ -778,6 +864,7 @@ namespace VU1Jit
 		ModuleSource source;
 		source.jump_targets = &JumpTargets;
 		source.ctx = this;
+		source.allowed_pages = ~m_volatile_pages;
 		// The modules it goes to become one with it (their entries are roots), so that code is compiled into one
 		// module only: copies of hot code in several modules would cost instruction cache.
 		const auto add_root = [&](u32 tpc, const Signature& tsig) {
@@ -812,6 +899,7 @@ namespace VU1Jit
 				source.roots.push_back(root);
 		}
 		old->generation = MAX_MERGES;
+		old->merge_at = ~u64(0);
 		if (!CompileModule(1, pc, sig, source, &cm))
 			return;
 		const Program* entry = Install(cm, true, generation);
@@ -952,16 +1040,16 @@ namespace VU1Jit
 				continue;
 			}
 
-			static const bool block_check = std::getenv("VU1JIT_BLOCKCHECK") != nullptr;
-			if (block_check && !m_ls_start)
+			const bool block_check = m_block_check;
+			if (block_check && !m_ls_start) [[unlikely]]
 			{
 				m_ls_start = std::make_unique<RunState>();
 				m_ls_jit = std::make_unique<RunState>();
 				m_ls_ref = std::make_unique<RunState>();
 			}
-			if (block_check)
+			if (block_check) [[unlikely]]
 				CaptureRunState(m_ls_start.get());
-			if (g_trace)
+			if (g_trace) [[unlikely]]
 			{
 				Console.WriteLn(fmt::format("  block {:#06x} sig {} cycle {} status {:#x} mac {:#x}", p->pc, p->sig.ToString(), VU1.cycle,
 					VU1.VI[REG_STATUS_FLAG].UL, VU1.VI[REG_MAC_FLAG].UL));
@@ -973,14 +1061,14 @@ namespace VU1Jit
 				}
 			}
 			const ExitSlot* xs = Run(p);
-			if (!xs)
+			if (!xs) [[unlikely]]
 				break;
 			const BlockExit& x = xs->x;
-			if (g_trace)
+			if (g_trace) [[unlikely]]
 				Console.WriteLn(fmt::format("  -> exit {} kind {} reason {} instrs {} tpc {:#x} cycle {} status {:#x} mac {:#x}",
 					static_cast<int>(xs - p->module->exits.data()), static_cast<int>(x.kind), static_cast<int>(x.reason), m_run_instrs,
 					VU1.VI[REG_TPC].UL, VU1.cycle, VU1.VI[REG_STATUS_FLAG].UL, VU1.VI[REG_MAC_FLAG].UL));
-			if (block_check)
+			if (block_check) [[unlikely]]
 			{
 				// Debugging: the same instructions on the interpreter from the same state, compared by the contract.
 				CaptureRunState(m_ls_jit.get());
@@ -1024,13 +1112,15 @@ namespace VU1Jit
 			if (x.chain)
 			{
 				ExitSlot& slot = const_cast<ExitSlot&>(*xs);
-				const u32 tpc = VU1.VI[REG_TPC].UL & VU1_PROGMASK;
+				const u32 target = VU1.VI[REG_TPC].UL;
+				const u32 tpc = target & VU1_PROGMASK;
 				Module* m = p->module;
-				if (x.dynamic_tpc)
+				const bool dynamic = x.dynamic_tpc;
+				const bool dyn_hit = dynamic && slot.dyn_next && slot.dyn_epoch == m_epoch && slot.dyn_target == target;
+				if (dynamic)
 				{
 					m_jumps++;
-					static const bool exit_stats = std::getenv("VU1JIT_EXITS") != nullptr;
-					if (exit_stats)
+					if (m_exit_stats) [[unlikely]]
 					{
 						auto it = std::find_if(slot.targets.begin(), slot.targets.end(), [tpc](const auto& t) { return t.first == tpc; });
 						if (it != slot.targets.end())
@@ -1038,38 +1128,51 @@ namespace VU1Jit
 						else if (slot.targets.size() < 8)
 							slot.targets.emplace_back(tpc, 1);
 					}
-					// Learning (section 6.4): the target as generated code would compare it.
-					if (!slot.jump)
-						slot.jump = FindJump(m->ranges[x.block].start, m->sigs[x.block], true);
-					const u32 target = VU1.VI[REG_TPC].UL;
-					std::vector<u32>& targets = slot.jump->targets;
-					if (targets.size() < MAX_JUMP_TARGETS && std::find(targets.begin(), targets.end(), target) == targets.end())
-						targets.push_back(target);
+					if (!dyn_hit)
+					{
+						// Learning (section 6.4): the target as generated code would compare it.
+						if (!slot.jump)
+							slot.jump = FindJump(m->ranges[x.block].start, m->sigs[x.block], true);
+						std::vector<u32>& targets = slot.jump->targets;
+						if (targets.size() < MAX_JUMP_TARGETS && std::find(targets.begin(), targets.end(), target) == targets.end())
+							targets.push_back(target);
+					}
 				}
 				// A module that often leaves for another one is compiled again with every block it reaches, its jumps'
 				// learned targets included; the exits after that go to the new module.
-				const Signature sig = x.sig;
-				const bool dynamic = x.dynamic_tpc;
-				bool merged = false;
-				if (++m->chain_exits >= (MergeExits() << (2 * m->generation)))
+				if (++m->chain_exits >= m->merge_at) [[unlikely]]
 				{
 					m->chain_exits = 0; // tested again after as many exits
 					if (WantsMerge(m))
 					{
-						Merge(m); // p, xs and x may be gone
-						merged = true;
+						const Signature sig = x.sig; // Merge may drop the module x belongs to
+						Merge(m);
+						next = Find(tpc, sig);
+						continue;
 					}
 				}
-				if (merged || dynamic)
+				if (dyn_hit)
+					next = slot.dyn_next;
+				else if (dynamic)
 				{
+					const Signature sig = x.sig;
+					const u64 flushes = m_flushes, dropped = m_dropped;
 					next = Find(tpc, sig);
+					if (m_flushes == flushes && m_dropped == dropped)
+					{
+						slot.dyn_tpc = tpc;
+						slot.dyn_target = target;
+						slot.dyn_next = next;
+						slot.dyn_epoch = m_epoch;
+					}
 				}
 				else if (slot.next && slot.next_epoch == m_epoch)
 					next = slot.next;
 				else
 				{
+					const Signature sig = x.sig;
 					const u64 flushes = m_flushes, dropped = m_dropped;
-					next = Find(tpc, x.sig);
+					next = Find(tpc, sig);
 					// Find may flush the cache or drop this exit's module: remember the link only if it did neither.
 					if (m_flushes == flushes && m_dropped == dropped)
 					{

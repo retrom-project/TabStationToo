@@ -24,6 +24,7 @@ namespace WebDisc
 {
 	static RequestBlock s_block;
 	static std::atomic<bool> s_aborted{false};
+	static std::atomic<u32> s_read_timeout_ms{READ_TIMEOUT_MS};
 
 	// Wait slices: requesters re-check the block state, their cancel flag and the deadline this often.
 	static constexpr double WAIT_SLICE_MS = 500.0;
@@ -152,7 +153,8 @@ s32 WebDisc::Read(u32 generation, void* dst, u64 offset, u32 length, const std::
 	slot->state.store(SLOT_PENDING, std::memory_order_seq_cst);
 	RingDoorbell();
 
-	const double deadline = emscripten_get_now() + static_cast<double>(timeout_ms);
+	const bool has_deadline = (timeout_ms != 0);
+	const double deadline = has_deadline ? (emscripten_get_now() + static_cast<double>(timeout_ms)) : 0.0;
 	bool cancelling = false;
 	bool deadline_cancel = false;
 	for (;;)
@@ -166,7 +168,7 @@ s32 WebDisc::Read(u32 generation, void* dst, u64 offset, u32 length, const std::
 			break;
 
 		const bool cancelled = cancel_requested();
-		const bool timed_out = !cancelled && (emscripten_get_now() >= deadline);
+		const bool timed_out = has_deadline && !cancelled && (emscripten_get_now() >= deadline);
 		const bool want_cancel = timed_out || cancelled;
 		const s32 block_state = s_block.state.load(std::memory_order_seq_cst);
 		if (!want_cancel && block_state == BLOCK_READY)
@@ -217,6 +219,16 @@ void WebDisc::ResumeReads()
 bool WebDisc::ReadsAborted()
 {
 	return s_aborted.load(std::memory_order_acquire);
+}
+
+void WebDisc::SetReadTimeoutMs(u32 timeout_ms)
+{
+	s_read_timeout_ms.store(timeout_ms, std::memory_order_release);
+}
+
+u32 WebDisc::GetReadTimeoutMs()
+{
+	return s_read_timeout_ms.load(std::memory_order_acquire);
 }
 
 const char* WebDisc::ResultName(s32 result)

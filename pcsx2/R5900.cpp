@@ -29,6 +29,9 @@
 #include "R5900OpcodeTables.h"
 
 #include "fmt/format.h"
+#ifdef ARCH_WASM
+#include "wasm/CodeWrites.h"
+#endif
 
 using namespace R5900;	// for R5900 disasm tools
 
@@ -573,7 +576,13 @@ int ParseArgumentString(u32 arg_block)
 
 		bool isSpace = (curchar == ' ');
 		if (isSpace)
-			memset(PSM(arg_block + i), 0, 1);
+		{
+			void* p = PSM(arg_block + i);
+			memset(p, 0, 1);
+#ifdef ARCH_WASM
+			CodeWrites::NoteSmall(p, 1);
+#endif
+		}
 		else if (wasSpace) // then we're at a new arg
 		{
 			if (argc < kMaxArgs)
@@ -633,9 +642,17 @@ void eeloadHook()
 			{
 				arg_ptr = memRead32(cpuRegs.GPR.n.a1.UD[0] + (a * 4));
 				arg_len = strlen((char *)PSM(arg_ptr));
-				memset(PSM(arg_ptr + arg_len), 0x20, 1);
+				void* p = PSM(arg_ptr + arg_len);
+				memset(p, 0x20, 1);
+#ifdef ARCH_WASM
+				CodeWrites::NoteSmall(p, 1);
+#endif
 			}
-			strcpy((char *)PSM(arg_ptr + arg_len + 1), EmuConfig.CurrentGameArgs.c_str());
+			void* dst_args = PSM(arg_ptr + arg_len + 1);
+			strcpy((char *)dst_args, EmuConfig.CurrentGameArgs.c_str());
+#ifdef ARCH_WASM
+			CodeWrites::Note(dst_args, EmuConfig.CurrentGameArgs.size() + 1);
+#endif
 			u32 first_arg_ptr = memRead32(cpuRegs.GPR.n.a1.UD[0]);
 #if DEBUG_LAUNCHARG
 			Console.WriteLn("eeloadHook: arg block is '%s'.", (char *)PSM(first_arg_ptr));
@@ -701,7 +718,11 @@ void eeloadHook()
 				if (!strcmp((char*)PSM(g_osdsys_str), "rom0:OSDSYS"))
 				{
 					// Overwrite OSDSYS with game's ELF name
-					strcpy((char*)PSM(g_osdsys_str), elfname.c_str());
+					void* dst = PSM(g_osdsys_str);
+					strcpy((char*)dst, elfname.c_str());
+#ifdef ARCH_WASM
+					CodeWrites::Note(dst, elfname.size() + 1);
+#endif
 					break;
 				}
 			}
@@ -747,8 +768,14 @@ void eeloadHook2()
 	// Add args string after game's ELF name that was written over "rom0:OSDSYS" by eeloadHook(). In between the ELF name and args
 	// string we insert a space character so that ParseArgumentString() has one continuous string to process.
 	int game_len = strlen((char *)PSM(g_osdsys_str));
-	memset(PSM(g_osdsys_str + game_len), 0x20, 1);
-	strcpy((char *)PSM(g_osdsys_str + game_len + 1), EmuConfig.CurrentGameArgs.c_str());
+	void* p_space = PSM(g_osdsys_str + game_len);
+	memset(p_space, 0x20, 1);
+	void* p_args = PSM(g_osdsys_str + game_len + 1);
+	strcpy((char *)p_args, EmuConfig.CurrentGameArgs.c_str());
+#ifdef ARCH_WASM
+	CodeWrites::NoteSmall(p_space, 1);
+	CodeWrites::Note(p_args, EmuConfig.CurrentGameArgs.size() + 1);
+#endif
 #if DEBUG_LAUNCHARG
 	Console.WriteLn("eeloadHook2: arg block is '%s'.", (char *)PSM(g_osdsys_str));
 #endif

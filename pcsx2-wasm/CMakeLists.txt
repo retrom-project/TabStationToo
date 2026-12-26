@@ -56,6 +56,8 @@ set(PCSX2_WASM_EXPORTS
 	_pcsx2web_boot
 	_pcsx2web_stop
 	_pcsx2web_state
+	_pcsx2web_set_paused
+	_pcsx2web_is_paused
 	_pcsx2web_speed
 	_pcsx2web_vps
 	_pcsx2web_thread_usage
@@ -69,6 +71,7 @@ set(PCSX2_WASM_EXPORTS
 	_pcsx2web_frame
 	_pcsx2web_surface_size
 	_pcsx2web_set_crisp
+	_pcsx2web_set_upscale
 	_pcsx2web_set_tv_shader
 	_pcsx2web_set_ee_cycle_rate
 	_pcsx2web_vsync_count
@@ -118,6 +121,12 @@ list(JOIN PCSX2_WASM_EXPORTS "," PCSX2_WASM_EXPORTS)
 set_property(TARGET pcsx2-wasm APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/jspi-fallback.js"
 	"${CMAKE_SOURCE_DIR}/pcsx2/wasm/WasmJitRuntime.js")
 
+option(PCSX2_WASM_PROFILING_FUNCS "Keep function names in pcsx2-wasm.wasm for readable stack traces" OFF)
+set(PCSX2_WASM_PROFILE_LINK_OPTIONS)
+if(PCSX2_WASM_PROFILING_FUNCS OR NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+	list(APPEND PCSX2_WASM_PROFILE_LINK_OPTIONS "--profiling-funcs")
+endif()
+
 # main() runs on a worker (PROXY_TO_PTHREAD) so the page's thread never blocks; the pool
 # covers the CPU, GS and software renderer threads without waiting on the page to spawn
 # workers (up to 6 rasterizer threads, Main.cpp). Emscripten's 64 KB default stacks are far too small for PCSX2.
@@ -130,15 +139,14 @@ target_link_options(pcsx2-wasm PRIVATE
 	"-sDEFAULT_PTHREAD_STACK_SIZE=2MB"
 	"-sFORCE_FILESYSTEM=1"
 	"-sEXPORTED_FUNCTIONS=${PCSX2_WASM_EXPORTS}"
-	"-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,FS,HEAPU8,HEAP32,wasmMemory"
+	"-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,FS,HEAPU8,HEAP32,wasmMemory,PThread"
 	# The GS thread waits for WebGPU (adapter, device, readbacks) by suspending its stack with JSPI
 	# (docs/web-port/WEBGPU-DESIGN.md §3.2). It only wraps main() and thread entry points; the
 	# pcsx2web_* exports stay synchronous. jspi-fallback.js lets the module start in browsers
 	# without JSPI, which then use the 2D path.
 	"-sJSPI"
 	"--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/jspi-fallback.js"
-	# Keep function names so traps give readable stacks.
-	"--profiling-funcs"
+	${PCSX2_WASM_PROFILE_LINK_OPTIONS}
 	${PCSX2_WASM_PRELOAD_OPTIONS}
 )
 

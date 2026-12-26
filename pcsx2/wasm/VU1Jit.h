@@ -39,7 +39,11 @@ public:
 	// SPR.cpp:58; VIF MPG without MTVU), so it only touches these atomics.
 	u32 GetMicroGeneration() const { return m_micro_gen.load(std::memory_order_acquire); }
 	u64 TakeDirtyPages() { return m_dirty_pages.exchange(0, std::memory_order_acq_rel); }
-	bool TakeFlushRequest() { return m_flush_requested.exchange(false, std::memory_order_acq_rel); }
+	bool TakeFlushRequest()
+	{
+		return m_flush_requested.load(std::memory_order_relaxed) &&
+			m_flush_requested.exchange(false, std::memory_order_acq_rel);
+	}
 
 	u32 GetEEThreadClears() const { return m_ee_clears.load(std::memory_order_relaxed); }
 	void SetCommittedCache(size_t bytes);

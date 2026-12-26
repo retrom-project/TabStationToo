@@ -270,10 +270,20 @@ private:
 		u8 topology;
 		WGPUTextureFormat rt_format;
 		WGPUTextureFormat ds_format;
-		u32 pad;
+		u32 tex_unorm8; ///< 1 when config.tex is Format::UNorm8 (WebGPU R8Unorm has no alpha swizzle)
 
 		TFXPipelineKey() { std::memset(static_cast<void*>(this), 0, sizeof(*this)); }
 		bool operator==(const TFXPipelineKey& rhs) const { return std::memcmp(this, &rhs, sizeof(*this)) == 0; }
+	};
+	struct TFXFSKey
+	{
+		GSHWDrawConfig::PSSelector ps;
+		u32 tex_unorm8;
+		bool operator==(const TFXFSKey& rhs) const { return ps == rhs.ps && tex_unorm8 == rhs.tex_unorm8; }
+	};
+	struct TFXFSKeyHash
+	{
+		size_t operator()(const TFXFSKey& k) const;
 	};
 	struct TFXPipelineKeyHash
 	{
@@ -293,7 +303,7 @@ private:
 	bool CreateHWResources();
 	void DestroyHWResources();
 	WGPUShaderModule GetTFXVertexModule(GSHWDrawConfig::VSSelector sel);
-	WGPUShaderModule GetTFXFragmentModule(const GSHWDrawConfig::PSSelector& sel);
+	WGPUShaderModule GetTFXFragmentModule(const GSHWDrawConfig::PSSelector& sel, bool tex_unorm8);
 	/// A TFX pipeline being created (§8.4): asked for by a draw, or prewarmed from the game's stored list.
 	struct PendingTFXPipeline
 	{
@@ -465,7 +475,7 @@ private:
 	WGPUTextureView m_null_view = nullptr;
 	WGPUBindGroup m_null_group2 = nullptr;
 	std::unordered_map<u8, WGPUShaderModule> m_tfx_vs_modules;
-	std::unordered_map<GSHWDrawConfig::PSSelector, WGPUShaderModule, GSHWDrawConfig::PSSelectorHash> m_tfx_fs_modules;
+	std::unordered_map<TFXFSKey, WGPUShaderModule, TFXFSKeyHash> m_tfx_fs_modules;
 	std::unordered_map<TFXPipelineKey, TFXPipeline, TFXPipelineKeyHash> m_tfx_pipelines;
 	std::unordered_map<TFXPipelineKey, PendingTFXPipeline, TFXPipelineKeyHash> m_tfx_pending;
 	std::vector<WGPUFutureWaitInfo> m_tfx_wait_infos;

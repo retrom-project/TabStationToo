@@ -41,6 +41,7 @@ protected:
 
 	s32 m_offset;
 	s32 m_blockofs;
+	s32 m_dataofs;
 	u32 m_blocksize;
 
 	// total number of blocks in the ISO image (including all parts)
@@ -59,6 +60,7 @@ public:
 	isoType GetType() const noexcept { return m_type; }
 	uint GetBlockCount() const noexcept { return m_blocks; }
 	int GetBlockOffset() const  noexcept { return m_blockofs; }
+	int GetDataOffset(const u8* raw_sector = nullptr) const noexcept;
 
 	const std::string& GetFilename() const
 	{

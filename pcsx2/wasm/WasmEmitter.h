@@ -50,6 +50,7 @@ namespace WasmJit
 		I16x8Splat = 0x10,
 		I32x4Splat = 0x11,
 		F32x4Splat = 0x13,
+		F64x2Splat = 0x14,
 		I32x4ExtractLane = 0x1b,
 		I32x4ReplaceLane = 0x1c,
 		F32x4ExtractLane = 0x1f,
@@ -74,6 +75,7 @@ namespace WasmJit
 		F32x4Gt = 0x44,
 		F32x4Le = 0x45,
 		F32x4Ge = 0x46,
+		F64x2Gt = 0x4a,
 		V128Not = 0x4d,
 		V128And = 0x4e,
 		V128AndNot = 0x4f,
@@ -83,16 +85,26 @@ namespace WasmJit
 		V128AnyTrue = 0x53,
 		V128Load32Lane = 0x56,
 		V128Store32Lane = 0x5a,
+		F32x4DemoteF64x2Zero = 0x5e,
+		F64x2PromoteLowF32x4 = 0x5f,
 		I8x16Bitmask = 0x64,
 		I8x16NarrowI16x8S = 0x65,
 		I8x16Add = 0x6e,
+		I8x16AddSatS = 0x6f,
+		I8x16AddSatU = 0x70,
 		I8x16Sub = 0x71,
+		I8x16SubSatS = 0x72,
+		I8x16SubSatU = 0x73,
 		I16x8NarrowI32x4S = 0x85,
 		I16x8Shl = 0x8b,
 		I16x8ShrS = 0x8c,
 		I16x8ShrU = 0x8d,
 		I16x8Add = 0x8e,
+		I16x8AddSatS = 0x8f,
+		I16x8AddSatU = 0x90,
 		I16x8Sub = 0x91,
+		I16x8SubSatS = 0x92,
+		I16x8SubSatU = 0x93,
 		I16x8MinS = 0x96,
 		I16x8MaxS = 0x98,
 		I32x4AllTrue = 0xa3,
@@ -117,8 +129,13 @@ namespace WasmJit
 		F32x4Max = 0xe9,
 		F32x4PMin = 0xea,
 		F32x4PMax = 0xeb,
+		F64x2Abs = 0xec,
+		F64x2Add = 0xf0,
+		F64x2Sub = 0xf1,
+		F64x2Mul = 0xf2,
 		I32x4TruncSatF32x4S = 0xf8,
 		F32x4ConvertI32x4S = 0xfa,
+		F64x2ConvertLowI32x4S = 0xfe,
 		// No relaxed SIMD: its results may differ between engines and CPUs (relaxed_madd is fused on
 		// FMA hardware), and generated code must match the interpreter bit for bit.
 	};
@@ -242,6 +259,7 @@ namespace WasmJit
 		}
 		void call(u32 func) { op(0x10); m_body.uleb(func); }
 		void call_indirect(u32 type, u32 table = 0) { op(0x11); m_body.uleb(type); m_body.uleb(table); }
+		void return_call(u32 func) { op(0x12); m_body.uleb(func); }
 		// Tail call (return_call) whose function index is patched later with patch_func(): returns where it is.
 		size_t return_call_patchable()
 		{
@@ -283,6 +301,7 @@ namespace WasmJit
 		void i32_const(s32 v) { op(0x41); m_body.sleb(v); }
 		void i64_const(s64 v) { op(0x42); m_body.sleb(v); }
 		void f32_const(float v) { op(0x43); m_body.bytes(&v, 4); }
+		void f64_const(double v) { op(0x44); m_body.bytes(&v, 8); }
 		void i32_eqz() { op(0x45); }
 		void i32_eq() { op(0x46); }
 		void i32_ne() { op(0x47); }
@@ -301,9 +320,14 @@ namespace WasmJit
 		void i64_gt_u() { op(0x56); }
 		void i64_le_u() { op(0x58); }
 		void i64_ge_u() { op(0x5a); }
+		void i32_clz() { op(0x67); }
 		void i32_add() { op(0x6a); }
 		void i32_sub() { op(0x6b); }
 		void i32_mul() { op(0x6c); }
+		void i32_div_s() { op(0x6d); }
+		void i32_div_u() { op(0x6e); }
+		void i32_rem_s() { op(0x6f); }
+		void i32_rem_u() { op(0x70); }
 		void i32_and() { op(0x71); }
 		void i32_or() { op(0x72); }
 		void i32_xor() { op(0x73); }
@@ -318,15 +342,26 @@ namespace WasmJit
 		void i64_shl() { op(0x86); }
 		void i64_shr_u() { op(0x88); }
 		void f32_eq() { op(0x5b); }
+		void f32_ne() { op(0x5c); }
 		void f32_lt() { op(0x5d); }
 		void f32_le() { op(0x5f); }
+		void f32_ge() { op(0x60); }
+		void f64_gt() { op(0x64); }
 		void i32_trunc_f32_s() { op(0xa8); }
+		void i32_trunc_f32_u() { op(0xa9); }
 		void f32_convert_i32_s() { op(0xb2); }
+		void f32_convert_i32_u() { op(0xb3); }
+		void f32_demote_f64() { op(0xb6); }
+		void f64_promote_f32() { op(0xbb); }
+		void f32_abs() { op(0x8b); }
 		void f32_add() { op(0x92); }
 		void f32_sub() { op(0x93); }
 		void f32_mul() { op(0x94); }
 		void f32_div() { op(0x95); }
 		void f32_sqrt() { op(0x91); }
+		void f64_abs() { op(0x99); }
+		void f64_sqrt() { op(0x9f); }
+		void f64_div() { op(0xa3); }
 		void i32_wrap_i64() { op(0xa7); }
 		void i64_extend_i32_u() { op(0xad); }
 		void i32_reinterpret_f32() { op(0xbc); }
@@ -417,6 +452,11 @@ namespace WasmJit
 		void v128_pooled_i32x4(u32 a, u32 b, u32 c, u32 d)
 		{
 			const u32 v[4] = {a, b, c, d};
+			v128_pooled(v);
+		}
+		void v128_pooled_f64x2(double a, double b)
+		{
+			const double v[2] = {a, b};
 			v128_pooled(v);
 		}
 		void shuffle(const u8 lanes[16])

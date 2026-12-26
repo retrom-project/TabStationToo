@@ -89,6 +89,7 @@ namespace
 			case WGPUTextureFormat_R32Float:
 			case WGPUTextureFormat_R16Uint:
 			case WGPUTextureFormat_R32Uint:
+			case WGPUTextureFormat_RGBA16Unorm:
 				return false;
 			default:
 				return true;
@@ -111,7 +112,14 @@ size_t GSDeviceWebGPU::TFXPipelineKeyHash::operator()(const TFXPipelineKey& k) c
 {
 	size_t h = 0;
 	HashCombine(h, k.ps.key_lo, k.ps.key_hi, k.blend, k.vs, k.dss, k.cms, k.topology, static_cast<u32>(k.rt_format),
-		static_cast<u32>(k.ds_format));
+		static_cast<u32>(k.ds_format), k.tex_unorm8);
+	return h;
+}
+
+size_t GSDeviceWebGPU::TFXFSKeyHash::operator()(const TFXFSKey& k) const
+{
+	size_t h = 0;
+	HashCombine(h, k.ps.key_lo, k.ps.key_hi, k.tex_unorm8);
 	return h;
 }
 
@@ -347,12 +355,13 @@ static WGSLPreprocessor::Macros TFXVertexMacros(GSHWDrawConfig::VSSelector sel)
 }
 
 // The macro list of GSDeviceVK::GetTFXFragmentShader.
-static WGSLPreprocessor::Macros TFXFragmentMacros(const GSHWDrawConfig::PSSelector& sel)
+static WGSLPreprocessor::Macros TFXFragmentMacros(const GSHWDrawConfig::PSSelector& sel, bool tex_unorm8 = false)
 {
 	WGSLPreprocessor::Macros macros;
-	macros.reserve(64);
+	macros.reserve(65);
 	auto add = [&macros](const char* n, u32 v) { macros.emplace_back(n, std::to_string(v)); };
 	macros.emplace_back("FRAGMENT_SHADER", "1");
+	add("PS_TEX_UNORM8", tex_unorm8 ? 1u : 0u);
 	add("PS_FST", sel.fst);
 	add("PS_WMS", sel.wms);
 	add("PS_WMT", sel.wmt);
@@ -434,20 +443,21 @@ WGPUShaderModule GSDeviceWebGPU::GetTFXVertexModule(GSHWDrawConfig::VSSelector s
 	return mod;
 }
 
-WGPUShaderModule GSDeviceWebGPU::GetTFXFragmentModule(const GSHWDrawConfig::PSSelector& sel)
+WGPUShaderModule GSDeviceWebGPU::GetTFXFragmentModule(const GSHWDrawConfig::PSSelector& sel, bool tex_unorm8)
 {
-	const auto it = m_tfx_fs_modules.find(sel);
+	const TFXFSKey fs_key{sel, tex_unorm8 ? 1u : 0u};
+	const auto it = m_tfx_fs_modules.find(fs_key);
 	if (it != m_tfx_fs_modules.end())
 		return it->second;
 
-	const WGSLPreprocessor::Macros macros = TFXFragmentMacros(sel);
+	const WGSLPreprocessor::Macros macros = TFXFragmentMacros(sel, tex_unorm8);
 
 	std::string error;
 	const std::string code = WGSLPreprocessor::Process(m_tfx_source, macros, &error);
 	if (!error.empty())
-		Console.ErrorFmt("WebGPU: tfx.wgsl (fragment {:016x}_{:016x}): {}", sel.key_hi, sel.key_lo, error);
-	WGPUShaderModule mod = CreateShaderModule(fmt::format("tfx ps {:016x}_{:016x}", sel.key_hi, sel.key_lo).c_str(), code);
-	m_tfx_fs_modules.emplace(sel, mod);
+		Console.ErrorFmt("WebGPU: tfx.wgsl (fragment {:016x}_{:016x} u{}): {}", sel.key_hi, sel.key_lo, fs_key.tex_unorm8, error);
+	WGPUShaderModule mod = CreateShaderModule(fmt::format("tfx ps {:016x}_{:016x} u{}", sel.key_hi, sel.key_lo, fs_key.tex_unorm8).c_str(), code);
+	m_tfx_fs_modules.emplace(fs_key, mod);
 	return mod;
 }
 
@@ -461,6 +471,7 @@ GSDeviceWebGPU::TFXPipelineKey GSDeviceWebGPU::MakeTFXKey(const GSHWDrawConfig& 
 	key.topology = static_cast<u8>(config.topology);
 	key.rt_format = rt ? rt->GetNativeFormat() : WGPUTextureFormat_Undefined;
 	key.ds_format = ds ? ds->GetNativeFormat() : WGPUTextureFormat_Undefined;
+	key.tex_unorm8 = (config.tex && config.tex->GetFormat() == GSTexture::Format::UNorm8) ? 1u : 0u;
 
 	if (!ds)
 		dss = GSHWDrawConfig::DepthStencilSelector::NoDepth();
@@ -489,6 +500,9 @@ GSDeviceWebGPU::TFXPipelineKey GSDeviceWebGPU::MakeTFXKey(const GSHWDrawConfig& 
 	}
 	if (!bs.enable)
 		bs = {};
+	// Blend constant is dynamic state (wgpuRenderPassEncoderSetBlendConstant), not part of the pipeline.
+	bs.constant = 0;
+	bs.constant_enable = 0;
 
 	key.blend = bs.key;
 	key.dss = dss.key;
@@ -498,9 +512,9 @@ GSDeviceWebGPU::TFXPipelineKey GSDeviceWebGPU::MakeTFXKey(const GSHWDrawConfig& 
 
 std::string GSDeviceWebGPU::TFXPipelineLabel(const TFXPipelineKey& key)
 {
-	return fmt::format("tfx {:02x}/{:016x}_{:016x} b{:08x} d{:02x} m{:x} t{} rt{} ds{}", key.vs, key.ps.key_hi,
+	return fmt::format("tfx {:02x}/{:016x}_{:016x} b{:08x} d{:02x} m{:x} t{} rt{} ds{} u{}", key.vs, key.ps.key_hi,
 		key.ps.key_lo, key.blend, key.dss, key.cms, key.topology, static_cast<int>(key.rt_format),
-		static_cast<int>(key.ds_format));
+		static_cast<int>(key.ds_format), key.tex_unorm8);
 }
 
 GSDeviceWebGPU::PendingTFXPipeline GSDeviceWebGPU::StartTFXPipeline(const TFXPipelineKey& key, bool prewarm)
@@ -517,7 +531,7 @@ GSDeviceWebGPU::PendingTFXPipeline GSDeviceWebGPU::StartTFXPipeline(const TFXPip
 	const GSHWDrawConfig::DepthStencilSelector dss(key.dss);
 
 	WGPUShaderModule vsm = GetTFXVertexModule(vs);
-	WGPUShaderModule fsm = GetTFXFragmentModule(key.ps);
+	WGPUShaderModule fsm = GetTFXFragmentModule(key.ps, key.tex_unorm8 != 0);
 	if (!vsm || !fsm)
 		return p;
 
@@ -850,8 +864,13 @@ bool GSDeviceWebGPU::IsUsableStoredTFXKey(const TFXPipelineKey& key) const
 	k.topology = key.topology;
 	k.rt_format = key.rt_format;
 	k.ds_format = key.ds_format;
-	if (!(k == key) || key.topology > 2 ||
+	k.tex_unorm8 = key.tex_unorm8;
+	if (!(k == key) || key.topology > 2 || key.tex_unorm8 > 1 ||
 		(key.rt_format == WGPUTextureFormat_Undefined && key.ds_format == WGPUTextureFormat_Undefined))
+		return false;
+	GSHWDrawConfig::BlendState bs;
+	bs.key = key.blend;
+	if (bs.constant != 0 || bs.constant_enable != 0)
 		return false;
 
 	// Only formats this device makes targets in (an unknown enum value must not reach the browser).
@@ -875,7 +894,7 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 	// each selector bit turns on, the blend, depth and colour mask fields each bit sets, and the texture
 	// format values. TFX_KEY_FORMAT covers the code: bump it when MakeTFXKey() or StartTFXPipeline()
 	// change how a key maps to a pipeline.
-	static constexpr u32 TFX_KEY_FORMAT = 1;
+	static constexpr u32 TFX_KEY_FORMAT = 3;
 	u64 h = 0xcbf29ce484222325ull;
 	auto bytes = [&h](const void* data, size_t size) {
 		for (size_t i = 0; i < size; i++)
@@ -903,7 +922,7 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 	for (const void* field : {static_cast<const void*>(&k.ps), static_cast<const void*>(&k.blend),
 			 static_cast<const void*>(&k.vs), static_cast<const void*>(&k.dss), static_cast<const void*>(&k.cms),
 			 static_cast<const void*>(&k.topology), static_cast<const void*>(&k.rt_format),
-			 static_cast<const void*>(&k.ds_format)})
+			 static_cast<const void*>(&k.ds_format), static_cast<const void*>(&k.tex_unorm8)})
 		value(static_cast<u32>(static_cast<const u8*>(field) - base));
 	bytes(m_tfx_source.data(), m_tfx_source.size());
 
@@ -914,17 +933,18 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 			ps.key_lo = 1ull << bit;
 		else
 			ps.key_hi = 1ull << (bit - 64);
-		macros(bit, TFXFragmentMacros(ps));
+		macros(bit, TFXFragmentMacros(ps, false));
 	}
+	macros(128, TFXFragmentMacros(GSHWDrawConfig::PSSelector{}, true));
 	for (u32 bit = 0; bit < 8; bit++)
 		macros(bit, TFXVertexMacros(GSHWDrawConfig::VSSelector(static_cast<u8>(1u << bit))));
 	for (u32 bit = 0; bit < 32; bit++)
 	{
 		GSHWDrawConfig::BlendState bs;
 		bs.key = 1u << bit;
-		for (u32 v : {static_cast<u32>(bs.enable), static_cast<u32>(bs.constant_enable), static_cast<u32>(bs.op),
+		for (u32 v : {static_cast<u32>(bs.enable), static_cast<u32>(bs.op),
 				 static_cast<u32>(bs.src_factor), static_cast<u32>(bs.dst_factor), static_cast<u32>(bs.src_factor_alpha),
-				 static_cast<u32>(bs.dst_factor_alpha), static_cast<u32>(bs.constant)})
+				 static_cast<u32>(bs.dst_factor_alpha)})
 			value(v);
 	}
 	for (u32 bit = 0; bit < 8; bit++)
@@ -1291,7 +1311,9 @@ void GSDeviceWebGPU::SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipel
 	}
 
 	auto ensure_pass = [&]() {
-		if (!m_pass || m_pass_is_present || m_pass_rt != draw_rt || m_pass_ds != draw_ds)
+		const bool need_clear = (draw_rt && draw_rt->GetState() != GSTexture::State::Dirty) ||
+								(draw_ds && draw_ds->GetState() != GSTexture::State::Dirty) || stencil_clear >= 0;
+		if (!m_pass || m_pass_is_present || m_pass_rt != draw_rt || m_pass_ds != draw_ds || need_clear)
 		{
 			BeginAttachmentPass(draw_rt, draw_ds, stencil_clear);
 			stencil_clear = -1; // passes resumed after a copy keep the stencil
@@ -1467,16 +1489,19 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 		}
 	}
 
-	// Keep the open pass when this draw needs only its colour or only its depth (GSDevice11/VK).
+	// Keep the open pass when this draw needs only its colour or only its depth (GSDevice11/VK),
+	// provided neither target has a pending clear or invalidation.
 	if (!draw_ds && draw_rt && m_pass && !m_pass_is_present && m_pass_rt == draw_rt && m_pass_ds &&
-		m_pass_ds->GetSize() == draw_rt->GetSize() && config.tex != m_pass_ds)
+		m_pass_ds->GetSize() == draw_rt->GetSize() && config.tex != m_pass_ds &&
+		draw_rt->GetState() == GSTexture::State::Dirty && m_pass_ds->GetState() == GSTexture::State::Dirty)
 	{
 		draw_ds = m_pass_ds;
 		config.depth = GSHWDrawConfig::DepthStencilSelector::NoDepth();
 		config.alpha_second_pass.depth = GSHWDrawConfig::DepthStencilSelector::NoDepth();
 	}
 	else if (!draw_rt && draw_ds && m_pass && !m_pass_is_present && m_pass_ds == draw_ds && m_pass_rt &&
-			 m_pass_rt->GetSize() == draw_ds->GetSize() && config.tex != m_pass_rt)
+			 m_pass_rt->GetSize() == draw_ds->GetSize() && config.tex != m_pass_rt &&
+			 draw_ds->GetState() == GSTexture::State::Dirty && m_pass_rt->GetState() == GSTexture::State::Dirty)
 	{
 		draw_rt = m_pass_rt;
 		config.ps.no_color = 1;
@@ -1538,7 +1563,12 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 	upload_ps_cb();
 
 	// A feedback draw that reads only its own pixel: a compute dispatch instead of a copy and a render pass.
-	if (m_cs_enabled && cfg_rt && draw_rt == cfg_rt && !cfg_ds && !colclip_rt && TryComputeFeedbackDraw(config, cfg_rt))
+	// Allow a bound depth target when depth/stencil are unused and no pending clear would be skipped.
+	const bool cs_ds_ok = !cfg_ds ||
+		(config.depth.ztst == ZTST_ALWAYS && !config.depth.zwe &&
+		 config.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Off &&
+		 cfg_ds->GetState() != GSTexture::State::Cleared);
+	if (m_cs_enabled && cfg_rt && draw_rt == cfg_rt && cs_ds_ok && !colclip_rt && TryComputeFeedbackDraw(config, cfg_rt))
 		return;
 	if (config.require_one_barrier || config.require_full_barrier)
 		m_cs_copied_draws++;
@@ -2178,8 +2208,8 @@ bool GSDeviceWebGPU::TryComputeFeedbackDraw(GSHWDrawConfig& config, GSTextureWeb
 	std::memcpy(m_uniform_buffer.GetCurrentHostPointer(), &params, sizeof(params));
 	m_uniform_buffer.CommitMemory(CS_PARAMS_SLOT);
 
-	// A run on another target, or none: start one with the target's contents in scratch texture 0.
-	if (m_cs_rt != rt || m_cs_run != sc)
+	// A run on another target, cleared target, or none: start one with the target's contents in scratch texture 0.
+	if (m_cs_rt != rt || m_cs_run != sc || rt->GetState() != GSTexture::State::Dirty)
 	{
 		FlushComputeRun();
 		EndRenderPass();
@@ -2229,17 +2259,19 @@ void GSDeviceWebGPU::FlushComputeRun()
 	wgpuComputePassEncoderEnd(m_cs_pass);
 	wgpuComputePassEncoderRelease(m_cs_pass);
 	m_cs_pass = nullptr;
-	WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-	src.texture = m_cs_run->tex[m_cs_current];
-	WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-	dst.texture = m_cs_rt->GetTexture();
-	const WGPUExtent3D extent = {static_cast<u32>(m_cs_run->size.x), static_cast<u32>(m_cs_run->size.y), 1};
-	wgpuCommandEncoderCopyTextureToTexture(GetCommandEncoder(), &src, &dst, &extent);
-	m_cs_rt->SetUseSerial(m_encoder_serial);
-	m_cs_rt->SetState(GSTexture::State::Dirty);
+	if (m_cs_rt->GetState() == GSTexture::State::Dirty)
+	{
+		WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		src.texture = m_cs_run->tex[m_cs_current];
+		WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+		dst.texture = m_cs_rt->GetTexture();
+		const WGPUExtent3D extent = {static_cast<u32>(m_cs_run->size.x), static_cast<u32>(m_cs_run->size.y), 1};
+		wgpuCommandEncoderCopyTextureToTexture(GetCommandEncoder(), &src, &dst, &extent);
+		m_cs_rt->SetUseSerial(m_encoder_serial);
+		g_perfmon.Put(GSPerfMon::TextureCopies, 1);
+	}
 	m_cs_encoding = false;
 	m_cs_run = nullptr;
 	m_cs_rt = nullptr;
 	m_cs_pass_pipeline = nullptr;
-	g_perfmon.Put(GSPerfMon::TextureCopies, 1);
 }

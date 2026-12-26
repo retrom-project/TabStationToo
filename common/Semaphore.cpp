@@ -14,6 +14,7 @@
 #include <emscripten/threading.h>
 
 #include <cmath>
+#include <optional>
 #endif
 
 #include <limits>
@@ -114,6 +115,11 @@ void Threading::WorkSema::WaitForWorkWithSpin()
 		}
 	}
 	u32 waited = 0;
+#ifdef __EMSCRIPTEN__
+	std::optional<ScopedWaitTimer> wait_timer;
+	if (value < 0)
+		wait_timer.emplace();
+#endif
 	while (value < 0)
 	{
 		if (waited > SPIN_TIME_NS)

@@ -117,12 +117,17 @@ namespace WebDisc
 	/// being published.
 	bool Query(Info* info, Error* error);
 
+	/// Configures the default read timeout in milliseconds (0 disables the C++ read deadline).
+	void SetReadTimeoutMs(u32 timeout_ms);
+	u32 GetReadTimeoutMs();
+
 	/// Reads length bytes at offset into dst for the disc opened at `generation`. Blocks the calling
 	/// pthread, never the browser's main thread. Returns the bytes read (fewer only at the end of the
-	/// disc) or a Result code. The read is cancelled when `cancel` becomes true, after timeout_ms, or
+	/// disc) or a Result code. The read is cancelled when `cancel` becomes true, after timeout_ms (0 disables
+	/// the C++ deadline so an external Content I/O bridge owns idle timeouts and network waits), or
 	/// after AbortReads(); dst is never written once this returns.
 	s32 Read(u32 generation, void* dst, u64 offset, u32 length, const std::atomic<bool>* cancel = nullptr,
-		u32 timeout_ms = READ_TIMEOUT_MS);
+		u32 timeout_ms = GetReadTimeoutMs());
 
 	/// Cancels every read in progress and fails new ones (E_CANCELLED) until ResumeReads(). Only touches
 	/// atomics, so the page's thread may call it (pcsx2web_stop() does, so that Stop never waits on a

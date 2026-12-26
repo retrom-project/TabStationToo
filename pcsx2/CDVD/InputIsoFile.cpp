@@ -142,7 +142,7 @@ int InputIsoFile::FinishRead3(u8* dst, uint mode)
 			length = 2328;
 			break;
 		case CDVD_MODE_2048:
-			_offset = 24;
+			_offset = GetDataOffset(m_readbuffer);
 			length = 2048;
 			break;
 	}
@@ -194,6 +194,7 @@ void InputIsoFile::_init()
 
 	m_offset = 0;
 	m_blockofs = 0;
+	m_dataofs = 24;
 	m_blocksize = 0;
 	m_blocks = 0;
 
@@ -231,6 +232,7 @@ bool InputIsoFile::Open(std::string srcfile, Error* error)
 	DevCon.WriteLn("  offset      = %d", m_offset);
 	DevCon.WriteLn("  blocksize   = %u", m_blocksize);
 	DevCon.WriteLn("  blockoffset = %d", m_blockofs);
+	DevCon.WriteLn("  dataoffset  = %d", m_dataofs);
 
 	return true;
 }
@@ -256,6 +258,24 @@ bool InputIsoFile::IsOpened() const
 	return m_reader != nullptr;
 }
 
+static constexpr u8 s_cd_sync[12] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+
+int InputIsoFile::GetDataOffset(const u8* raw_sector) const noexcept
+{
+	// Raw 2352/2448-byte CD sectors store sync(12) + header(4) at byte 0; user data starts at +16
+	// for MODE1 and +24 (after the 8-byte XA subheader) for MODE2.
+	if (m_blockofs == 0 && m_blocksize >= 2352 && raw_sector != nullptr &&
+		std::memcmp(raw_sector, s_cd_sync, sizeof(s_cd_sync)) == 0)
+	{
+		const u8 mode = raw_sector[15] & 3;
+		if (mode == 1)
+			return 16;
+		if (mode == 2)
+			return 24;
+	}
+	return m_dataofs;
+}
+
 bool InputIsoFile::tryIsoType(u32 size, u32 offset, u32 blockofs)
 {
 	u8 buf[2456];
@@ -263,6 +283,7 @@ bool InputIsoFile::tryIsoType(u32 size, u32 offset, u32 blockofs)
 	m_blocksize = size;
 	m_offset = offset;
 	m_blockofs = blockofs;
+	m_dataofs = 24;
 
 	m_reader->SetDataOffset(offset);
 	m_reader->SetBlockSize(size);
@@ -270,12 +291,24 @@ bool InputIsoFile::tryIsoType(u32 size, u32 offset, u32 blockofs)
 	if (ReadSync(buf, 16) < 0)
 		return false;
 
-	if (strncmp((char*)(buf + 25), "CD001", 5)) // Not ISO 9660 compliant
-		return false;
+	if (strncmp((char*)(buf + 25), "CD001", 5) == 0) // ISO 9660 at standard offset +24 (ISO 2048, RAW 2336, MODE2 2352/2448)
+	{
+		m_dataofs = 24;
+		m_type = (*(u16*)(buf + 190) == 2048) ? ISOTYPE_CD : ISOTYPE_DVD;
+		return true; // We can deal with this.
+	}
 
-	m_type = (*(u16*)(buf + 190) == 2048) ? ISOTYPE_CD : ISOTYPE_DVD;
+	// Raw CD MODE1 (2352 or 2448 bytes, flat or CHD TYPE:MODE1_RAW): 12-byte sync + 4-byte header
+	// (mode == 1) followed directly by the 2048-byte ISO 9660 Primary Volume Descriptor at +16.
+	if (blockofs == 0 && size >= 2352 && std::memcmp(buf, s_cd_sync, sizeof(s_cd_sync)) == 0 &&
+		(buf[15] & 3) == 1 && buf[16] == 0x01 && std::memcmp(buf + 17, "CD001", 5) == 0)
+	{
+		m_dataofs = 16;
+		m_type = ISOTYPE_CD;
+		return true;
+	}
 
-	return true; // We can deal with this.
+	return false;
 }
 
 // based on florin's CDVDbin detection code :)

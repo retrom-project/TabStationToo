@@ -7,7 +7,82 @@
 #include "Gif_Unit.h"
 #include "MTVU.h"
 #ifdef ARCH_WASM
+#include "common/FPControl.h"
 #include "wasm/VU1JitHooks.h"
+
+namespace
+{
+	// WebAssembly has no dynamic floating-point rounding mode control (FPControlRegister::SetCurrent
+	// only updates a software shadow register). Games enabling VuAddSubHack (e.g. tri-Ace archive
+	// decryption on VU0) rely on exact PS2 VU0 ChopZero (round-toward-zero + FTZ) rounding.
+	// Scoped to VU0 + VuAddSubHack so VU1 stays bit-identical to VU1Jit and other games incur no cost.
+	__fi bool WasmVuChopActive(const VURegs* VU)
+	{
+		return VU == &VU0 && CHECK_VUADDSUBHACK &&
+			FPControlRegister::GetCurrent().GetRoundMode() == FPRoundMode::ChopZero;
+	}
+
+	__fi float WasmRoundF64ToF32Chop(double d)
+	{
+		if (d == 0.0)
+			return static_cast<float>(d);
+		const float f = static_cast<float>(d);
+		u32 bits = std::bit_cast<u32>(f);
+		if (std::fabs(static_cast<double>(f)) > std::fabs(d))
+			bits -= 1;
+		if ((bits & 0x7f800000u) == 0)
+			bits &= 0x80000000u;
+		return std::bit_cast<float>(bits);
+	}
+
+	__fi float WasmVuAdd(const VURegs* VU, float a, float b)
+	{
+		if (!WasmVuChopActive(VU))
+			return a + b;
+		if (a == 0.0f || b == 0.0f)
+			return a + b;
+		const u32 ab = std::bit_cast<u32>(a);
+		const u32 bb = std::bit_cast<u32>(b);
+		const s32 ea = static_cast<s32>((ab >> 23) & 0xffu);
+		const s32 eb = static_cast<s32>((bb >> 23) & 0xffu);
+		if (ea == 255 || eb == 255)
+			return a + b;
+		const s32 diff = ea - eb;
+		// For |diff| <= 25, binary64 holds the sum of two binary32 values with zero rounding error.
+		// For |diff| >= 26, the smaller operand is < 0.5 ULP below the larger, so RTZ is exact.
+		if (diff >= 26)
+			return ((ab ^ bb) & 0x80000000u) ? std::bit_cast<float>(ab - 1u) : a;
+		if (diff <= -26)
+			return ((ab ^ bb) & 0x80000000u) ? std::bit_cast<float>(bb - 1u) : b;
+		return WasmRoundF64ToF32Chop(static_cast<double>(a) + static_cast<double>(b));
+	}
+
+	__fi float WasmVuSub(const VURegs* VU, float a, float b)
+	{
+		return WasmVuAdd(VU, a, -b);
+	}
+
+	__fi float WasmVuMul(const VURegs* VU, float a, float b)
+	{
+		if (!WasmVuChopActive(VU))
+			return a * b;
+		return WasmRoundF64ToF32Chop(static_cast<double>(a) * static_cast<double>(b));
+	}
+
+	__fi float WasmVuDiv(const VURegs* VU, float a, float b)
+	{
+		if (!WasmVuChopActive(VU))
+			return a / b;
+		return WasmRoundF64ToF32Chop(static_cast<double>(a) / static_cast<double>(b));
+	}
+
+	__fi float WasmVuSqrt(const VURegs* VU, float a)
+	{
+		if (!WasmVuChopActive(VU))
+			return std::sqrt(a);
+		return WasmRoundF64ToF32Chop(std::sqrt(static_cast<double>(a)));
+	}
+} // namespace
 #endif
 
 #include <cmath>
@@ -465,7 +540,7 @@ static __fi float vuDouble(u32 f)
 }
 #endif
 
-static __fi float vuADD_TriAceHack(u32 a, u32 b)
+static __fi float vuADD_TriAceHack(const VURegs* VU, u32 a, u32 b)
 {
 	// On VU0 TriAce Games use ADDi and expects these bit-perfect results:
 	//if (a == 0xb3e2a619 && b == 0x42546666) return vuDouble(0x42546666);
@@ -488,7 +563,12 @@ static __fi float vuADD_TriAceHack(u32 a, u32 b)
 	s32 bExp = (b >> 23) & 0xff;
 	if (aExp - bExp >= 25) b &= 0x80000000;
 	if (aExp - bExp <=-25) a &= 0x80000000;
+#ifdef ARCH_WASM
+	float ret = WasmVuAdd(VU, vuDouble(a), vuDouble(b));
+#else
+	(void)VU;
 	float ret = vuDouble(a) + vuDouble(b);
+#endif
 	//DevCon.WriteLn("aExp = %d, bExp = %d", aExp, bExp);
 	//DevCon.WriteLn("0x%08x + 0x%08x = 0x%08x", a, b, (u32&)ret);
 	//DevCon.WriteLn("%f + %f = %f", vuDouble(a), vuDouble(b), ret);
@@ -530,31 +610,36 @@ static __fi VECTOR* _getDst(VURegs* VU)
 		return &VU->VF[_Fd_];
 }
 
-template <float(*Fn)(u32, u32), MACOpDst Dst>
+template <float(*Fn)(const VURegs*, u32, u32), MACOpDst Dst>
 static __fi void applyBinaryMACOp(VURegs* VU)
 {
 	VECTOR* dst = _getDst<Dst>(VU);
-	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
-	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
-	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
-	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
 	VU_STAT_UPDATE(VU);
 }
 
-template <float(*Fn)(u32, u32), MACOpDst Dst>
+template <float(*Fn)(const VURegs*, u32, u32), MACOpDst Dst>
 static __fi void applyBinaryMACOpBroadcast(VURegs* VU, u32 bc)
 {
 	VECTOR* dst = _getDst<Dst>(VU);
-	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU->VF[_Fs_].i.x, bc)); } else VU_MACx_CLEAR(VU);
-	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU->VF[_Fs_].i.y, bc)); } else VU_MACy_CLEAR(VU);
-	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU->VF[_Fs_].i.z, bc)); } else VU_MACz_CLEAR(VU);
-	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU->VF[_Fs_].i.w, bc)); } else VU_MACw_CLEAR(VU);
+	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.x, bc)); } else VU_MACx_CLEAR(VU);
+	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.y, bc)); } else VU_MACy_CLEAR(VU);
+	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.z, bc)); } else VU_MACz_CLEAR(VU);
+	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU, VU->VF[_Fs_].i.w, bc)); } else VU_MACw_CLEAR(VU);
 	VU_STAT_UPDATE(VU);
 }
 
-static __fi float _vuOpADD(u32 fs, u32 ft)
+static __fi float _vuOpADD(const VURegs* VU, u32 fs, u32 ft)
 {
+#ifdef ARCH_WASM
+	return WasmVuAdd(VU, vuDouble(fs), vuDouble(ft));
+#else
+	(void)VU;
 	return vuDouble(fs) + vuDouble(ft);
+#endif
 }
 
 static __fi void _vuADD(VURegs* VU)
@@ -603,9 +688,14 @@ static __fi void _vuADDAy(VURegs* VU) { vuADDAbc(VU, VU->VF[_Ft_].i.y); }
 static __fi void _vuADDAz(VURegs* VU) { vuADDAbc(VU, VU->VF[_Ft_].i.z); }
 static __fi void _vuADDAw(VURegs* VU) { vuADDAbc(VU, VU->VF[_Ft_].i.w); }
 
-static __fi float _vuOpSUB(u32 fs, u32 ft)
+static __fi float _vuOpSUB(const VURegs* VU, u32 fs, u32 ft)
 {
+#ifdef ARCH_WASM
+	return WasmVuSub(VU, vuDouble(fs), vuDouble(ft));
+#else
+	(void)VU;
 	return vuDouble(fs) - vuDouble(ft);
+#endif
 }
 
 static __fi void _vuSUB(VURegs* VU)
@@ -642,9 +732,14 @@ static __fi void _vuSUBAy(VURegs* VU) { vuSUBAbc(VU, VU->VF[_Ft_].i.y); }
 static __fi void _vuSUBAz(VURegs* VU) { vuSUBAbc(VU, VU->VF[_Ft_].i.z); }
 static __fi void _vuSUBAw(VURegs* VU) { vuSUBAbc(VU, VU->VF[_Ft_].i.w); }
 
-static __fi float _vuOpMUL(u32 fs, u32 ft)
+static __fi float _vuOpMUL(const VURegs* VU, u32 fs, u32 ft)
 {
+#ifdef ARCH_WASM
+	return WasmVuMul(VU, vuDouble(fs), vuDouble(ft));
+#else
+	(void)VU;
 	return vuDouble(fs) * vuDouble(ft);
+#endif
 }
 
 static __fi void _vuMUL(VURegs* VU)
@@ -682,31 +777,36 @@ static __fi void _vuMULAy(VURegs* VU) { vuMULAbc(VU, VU->VF[_Ft_].i.y); }
 static __fi void _vuMULAz(VURegs* VU) { vuMULAbc(VU, VU->VF[_Ft_].i.z); }
 static __fi void _vuMULAw(VURegs* VU) { vuMULAbc(VU, VU->VF[_Ft_].i.w); }
 
-template <float(*Fn)(u32, u32, u32), MACOpDst Dst>
+template <float(*Fn)(const VURegs*, u32, u32, u32), MACOpDst Dst>
 static __fi void applyTernaryMACOp(VURegs* VU)
 {
 	VECTOR* dst = _getDst<Dst>(VU);
-	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
-	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
-	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
-	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU, VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU, VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU, VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU, VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
 	VU_STAT_UPDATE(VU);
 }
 
-template <float(*Fn)(u32, u32, u32), MACOpDst Dst>
+template <float(*Fn)(const VURegs*, u32, u32, u32), MACOpDst Dst>
 static __fi void applyTernaryMACOpBroadcast(VURegs* VU, u32 bc)
 {
 	VECTOR* dst = _getDst<Dst>(VU);
-	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU->ACC.i.x, VU->VF[_Fs_].i.x, bc)); } else VU_MACx_CLEAR(VU);
-	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU->ACC.i.y, VU->VF[_Fs_].i.y, bc)); } else VU_MACy_CLEAR(VU);
-	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU->ACC.i.z, VU->VF[_Fs_].i.z, bc)); } else VU_MACz_CLEAR(VU);
-	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU->ACC.i.w, VU->VF[_Fs_].i.w, bc)); } else VU_MACw_CLEAR(VU);
+	if (_X) { dst->i.x = VU_MACx_UPDATE(VU, Fn(VU, VU->ACC.i.x, VU->VF[_Fs_].i.x, bc)); } else VU_MACx_CLEAR(VU);
+	if (_Y) { dst->i.y = VU_MACy_UPDATE(VU, Fn(VU, VU->ACC.i.y, VU->VF[_Fs_].i.y, bc)); } else VU_MACy_CLEAR(VU);
+	if (_Z) { dst->i.z = VU_MACz_UPDATE(VU, Fn(VU, VU->ACC.i.z, VU->VF[_Fs_].i.z, bc)); } else VU_MACz_CLEAR(VU);
+	if (_W) { dst->i.w = VU_MACw_UPDATE(VU, Fn(VU, VU->ACC.i.w, VU->VF[_Fs_].i.w, bc)); } else VU_MACw_CLEAR(VU);
 	VU_STAT_UPDATE(VU);
 }
 
-static __fi float _vuOpMADD(u32 acc, u32 fs, u32 ft)
+static __fi float _vuOpMADD(const VURegs* VU, u32 acc, u32 fs, u32 ft)
 {
+#ifdef ARCH_WASM
+	return WasmVuAdd(VU, vuDouble(acc), WasmVuMul(VU, vuDouble(fs), vuDouble(ft)));
+#else
+	(void)VU;
 	return vuDouble(acc) + vuDouble(fs) * vuDouble(ft);
+#endif
 }
 
 static __fi void _vuMADD(VURegs* VU)
@@ -743,9 +843,14 @@ static __fi void _vuMADDAy(VURegs* VU) { vuMADDAbc(VU, VU->VF[_Ft_].i.y); }
 static __fi void _vuMADDAz(VURegs* VU) { vuMADDAbc(VU, VU->VF[_Ft_].i.z); }
 static __fi void _vuMADDAw(VURegs* VU) { vuMADDAbc(VU, VU->VF[_Ft_].i.w); }
 
-static __fi float _vuOpMSUB(u32 acc, u32 fs, u32 ft)
+static __fi float _vuOpMSUB(const VURegs* VU, u32 acc, u32 fs, u32 ft)
 {
+#ifdef ARCH_WASM
+	return WasmVuSub(VU, vuDouble(acc), WasmVuMul(VU, vuDouble(fs), vuDouble(ft)));
+#else
+	(void)VU;
 	return vuDouble(acc) - vuDouble(fs) * vuDouble(ft);
+#endif
 }
 
 static __fi void _vuMSUB(VURegs* VU)
@@ -843,9 +948,15 @@ static __fi void _vuMINIw(VURegs* VU) { applyMinMaxBroadcast<fp_min>(VU, VU->VF[
 
 static __fi void _vuOPMULA(VURegs* VU)
 {
+#ifdef ARCH_WASM
+	VU->ACC.i.x = VU_MACx_UPDATE(VU, WasmVuMul(VU, vuDouble(VU->VF[_Fs_].i.y), vuDouble(VU->VF[_Ft_].i.z)));
+	VU->ACC.i.y = VU_MACy_UPDATE(VU, WasmVuMul(VU, vuDouble(VU->VF[_Fs_].i.z), vuDouble(VU->VF[_Ft_].i.x)));
+	VU->ACC.i.z = VU_MACz_UPDATE(VU, WasmVuMul(VU, vuDouble(VU->VF[_Fs_].i.x), vuDouble(VU->VF[_Ft_].i.y)));
+#else
 	VU->ACC.i.x = VU_MACx_UPDATE(VU, vuDouble(VU->VF[_Fs_].i.y) * vuDouble(VU->VF[_Ft_].i.z));
 	VU->ACC.i.y = VU_MACy_UPDATE(VU, vuDouble(VU->VF[_Fs_].i.z) * vuDouble(VU->VF[_Ft_].i.x));
 	VU->ACC.i.z = VU_MACz_UPDATE(VU, vuDouble(VU->VF[_Fs_].i.x) * vuDouble(VU->VF[_Ft_].i.y));
+#endif
 	VU_STAT_UPDATE(VU);
 }
 
@@ -866,9 +977,15 @@ static __fi void _vuOPMSUB(VURegs* VU)
 	fsy = vuDouble(VU->VF[_Fs_].i.y);
 	fsz = vuDouble(VU->VF[_Fs_].i.z);
 
+#ifdef ARCH_WASM
+	dst->i.x = VU_MACx_UPDATE(VU, WasmVuSub(VU, vuDouble(VU->ACC.i.x), WasmVuMul(VU, fsy, ftz)));
+	dst->i.y = VU_MACy_UPDATE(VU, WasmVuSub(VU, vuDouble(VU->ACC.i.y), WasmVuMul(VU, fsz, ftx)));
+	dst->i.z = VU_MACz_UPDATE(VU, WasmVuSub(VU, vuDouble(VU->ACC.i.z), WasmVuMul(VU, fsx, fty)));
+#else
 	dst->i.x = VU_MACx_UPDATE(VU, vuDouble(VU->ACC.i.x) - fsy * ftz);
 	dst->i.y = VU_MACy_UPDATE(VU, vuDouble(VU->ACC.i.y) - fsz * ftx);
 	dst->i.z = VU_MACz_UPDATE(VU, vuDouble(VU->ACC.i.z) - fsx * fty);
+#endif
 	VU_STAT_UPDATE(VU);
 }
 
@@ -904,10 +1021,35 @@ static __fi u32 intToFloat(u32 uvalue)
 	return std::bit_cast<u32>(fvalue);
 }
 
+#ifdef ARCH_WASM
+template <u32 Offset>
+static __fi u32 intToFloatChop(u32 uvalue)
+{
+	double dvalue = static_cast<double>(static_cast<s32>(uvalue));
+	if (Offset)
+		dvalue *= static_cast<double>(std::bit_cast<float>(0x3f800000 - (Offset << 23)));
+	return std::bit_cast<u32>(WasmRoundF64ToF32Chop(dvalue));
+}
+
+template <u32 Offset>
+static __fi void applyIntToFloat(VURegs* VU)
+{
+	if (WasmVuChopActive(VU))
+		applyUnaryFunction<intToFloatChop<Offset>>(VU);
+	else
+		applyUnaryFunction<intToFloat<Offset>>(VU);
+}
+
+static __fi void _vuITOF0 (VURegs* VU) { applyIntToFloat< 0>(VU); }
+static __fi void _vuITOF4 (VURegs* VU) { applyIntToFloat< 4>(VU); }
+static __fi void _vuITOF12(VURegs* VU) { applyIntToFloat<12>(VU); }
+static __fi void _vuITOF15(VURegs* VU) { applyIntToFloat<15>(VU); }
+#else
 static __fi void _vuITOF0 (VURegs* VU) { applyUnaryFunction<intToFloat< 0>>(VU); }
 static __fi void _vuITOF4 (VURegs* VU) { applyUnaryFunction<intToFloat< 4>>(VU); }
 static __fi void _vuITOF12(VURegs* VU) { applyUnaryFunction<intToFloat<12>>(VU); }
 static __fi void _vuITOF15(VURegs* VU) { applyUnaryFunction<intToFloat<15>>(VU); }
+#endif
 
 static __fi void _vuCLIP(VURegs* VU)
 {
@@ -953,7 +1095,11 @@ static __fi void _vuDIV(VURegs* VU)
 	}
 	else
 	{
+#ifdef ARCH_WASM
+		VU->q.F = WasmVuDiv(VU, fs, ft);
+#else
 		VU->q.F = fs / ft;
+#endif
 		VU->q.F = vuDouble(VU->q.UL);
 	}
 }
@@ -966,7 +1112,11 @@ static __fi void _vuSQRT(VURegs* VU)
 
 	if (ft < 0.0)
 		VU->statusflag |= 0x10;
+#ifdef ARCH_WASM
+	VU->q.F = WasmVuSqrt(VU, fabs(ft));
+#else
 	VU->q.F = sqrt(fabs(ft));
+#endif
 	VU->q.F = vuDouble(VU->q.UL);
 }
 
@@ -1008,8 +1158,13 @@ static __fi void _vuRSQRT(VURegs* VU)
 			VU->statusflag |= 0x10;
 		}
 
+#ifdef ARCH_WASM
+		temp = WasmVuSqrt(VU, fabs(ft));
+		VU->q.F = WasmVuDiv(VU, fs, temp);
+#else
 		temp = sqrt(fabs(ft));
 		VU->q.F = fs / temp;
+#endif
 		VU->q.F = vuDouble(VU->q.UL);
 	}
 }

@@ -8,6 +8,9 @@
 #include "R3000A.h"
 #include "IopHw.h"
 #include "Config.h"
+#ifdef ARCH_WASM
+#include "wasm/CodeWrites.h"
+#endif
 
 static constexpr int CYCLES_PER_WORD = 24;
 
@@ -372,6 +375,9 @@ void V_Core::FinishDMAread()
 
 	const u32 buff1size = (buff1end - ActiveTSA);
 	memcpy(DMARPtr, GetMemPtr(ActiveTSA), buff1size * 2);
+#ifdef ARCH_WASM
+	CodeWrites::Note(DMARPtr, buff1size * 2);
+#endif
 	// Note on TSA's position after our copy finishes:
 	// IRQA should be measured by the end of the writepos+0x20.  But the TDA
 	// should be written back at the precise endpoint of the xfer.
@@ -389,6 +395,9 @@ void V_Core::FinishDMAread()
 		// second branch needs cleared:
 		// It starts at the beginning of memory and moves forward to buff2end
 		memcpy(DMARPtr, GetMemPtr(0), buff2end * 2);
+#ifdef ARCH_WASM
+		CodeWrites::Note(DMARPtr, buff2end * 2);
+#endif
 
 		TDA = (buff2end) & 0xfffff;
 

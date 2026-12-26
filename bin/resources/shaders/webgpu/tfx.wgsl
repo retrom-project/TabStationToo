@@ -395,6 +395,9 @@ fn tex_fetch(xy: vec2i) -> vec4f
 {
 #if PS_DEPTH_FMT > 0
 	return textureLoad(TextureRaw, xy, 0);
+#elif PS_TEX_UNORM8
+	// WebGPU R8Unorm has no view swizzle; emulate Vulkan/GL/DX11 UNorm8 -> (0, 0, 0, r).
+	return vec4f(0.0f, 0.0f, 0.0f, textureLoad(Texture, xy, 0).r);
 #else
 	return textureLoad(Texture, xy, 0);
 #endif
@@ -568,13 +571,18 @@ fn sample_c(uv_in: vec2f) -> vec4f
 #endif
 
 #if PS_ANISOTROPIC_FILTERING > 1
-	return sample_c_af(uv, vsIn.t.w);
+	let sampled = sample_c_af(uv, vsIn.t.w);
 #elif PS_AUTOMATIC_LOD == 1
-	return textureSample(Texture, TextureSampler, uv);
+	let sampled = textureSample(Texture, TextureSampler, uv);
 #elif PS_MANUAL_LOD == 1
-	return textureSampleLevel(Texture, TextureSampler, uv, manual_lod(vsIn.t.w));
+	let sampled = textureSampleLevel(Texture, TextureSampler, uv, manual_lod(vsIn.t.w));
 #else
-	return textureSampleLevel(Texture, TextureSampler, uv, 0.0f); // No lod
+	let sampled = textureSampleLevel(Texture, TextureSampler, uv, 0.0f); // No lod
+#endif
+#if PS_TEX_UNORM8
+	return vec4f(0.0f, 0.0f, 0.0f, sampled.r);
+#else
+	return sampled;
 #endif
 #endif
 }

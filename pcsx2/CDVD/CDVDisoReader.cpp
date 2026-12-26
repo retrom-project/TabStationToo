@@ -111,7 +111,7 @@ static bool testForPrimaryVolumeDescriptor(const std::array<u8, CD_FRAMESIZE_RAW
 {
 	const std::array<u8, 6> identifier = {1, 'C', 'D', '0', '0', '1'};
 
-	return std::equal(identifier.begin(), identifier.end(), buffer.begin() + iso.GetBlockOffset());
+	return std::equal(identifier.begin(), identifier.end(), buffer.begin() + iso.GetDataOffset(buffer.data()));
 }
 
 static void FindLayer1Start()
@@ -133,7 +133,7 @@ static void FindLayer1Start()
 
 	// The volume space size (sector count) is located at bytes 80-87 - 80-83
 	// is the little endian size, 84-87 is the big endian size.
-	const int offset = iso.GetBlockOffset();
+	const int offset = iso.GetDataOffset(buffer.data());
 	uint blockresult = buffer[offset + 80] + (buffer[offset + 81] << 8) + (buffer[offset + 82] << 16) + (buffer[offset + 83] << 24);
 
 	// If the ISO sector count is larger than the volume size, then we should
@@ -351,7 +351,7 @@ static s32 ISOreadSector(u8* tempbuffer, u32 lsn, int mode)
 			psize = 2328;
 			break;
 		case CDVD_MODE_2048:
-			pbuffer += 24;
+			pbuffer += iso.GetDataOffset(cdbuffer);
 			psize = 2048;
 			break;
 

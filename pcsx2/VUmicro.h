@@ -172,8 +172,11 @@ extern BaseVUmicroCPU* CpuVU1;
 extern void vu0ResetRegs();
 extern void vu0ExecMicro(u32 addr);
 extern void vu0Exec(VURegs* VU);
+extern void _vu0WaitMicro();
 extern void _vu0FinishMicro();
 extern void vu0Finish();
+extern void vu0Sync();
+extern void vu0SyncFinishInterlocked();
 
 // VU1
 extern void vu1Finish(bool add_cycles);

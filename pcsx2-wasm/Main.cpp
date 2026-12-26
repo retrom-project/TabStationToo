@@ -113,6 +113,7 @@ static MemorySettingsInterface s_settings_interface;
 static std::vector<u8> s_roboto_font_data;
 
 static std::atomic<int> s_state{WEB_STATE_WAITING};
+static std::atomic<int> s_vm_paused{0};
 static std::atomic<bool> s_fatal_error{false};
 static std::atomic<bool> s_stop_requested{false};
 // The VU1 JIT for the next boots: on by default, off with the page's ?vu1jit=0.
@@ -1613,6 +1614,12 @@ static void ParseArguments(int argc, char* argv[])
 			// the draws that need one still being created (frames identical to a run with no skips).
 			WebGPUHost::SetPipelinesWait(std::string_view(argv[++i]) == "wait");
 		}
+		else if (arg == "-disc-timeout" && has_value)
+		{
+			const auto ms = StringUtil::FromChars<u32>(argv[++i]);
+			if (ms.has_value())
+				WebDisc::SetReadTimeoutMs(ms.value());
+		}
 		else if (arg == "-set" && has_value)
 		{
 			const std::string_view setting = argv[++i];
@@ -2007,6 +2014,7 @@ static void RunVM(const std::string& bios_name)
 	}
 
 	VMManager::SetState(VMState::Running);
+	s_vm_paused.store(0, std::memory_order_release);
 	s_state.store(WEB_STATE_RUNNING, std::memory_order_release);
 
 	// Same loop as the Qt EmuThread, minus its event loop.
@@ -2037,6 +2045,7 @@ static void RunVM(const std::string& bios_name)
 	}
 
 	VMManager::Shutdown(false);
+	s_vm_paused.store(0, std::memory_order_release);
 	s_memcard_status[0].store(0, std::memory_order_release);
 	s_speed.store(0.0f, std::memory_order_relaxed);
 	s_vps.store(0.0f, std::memory_order_relaxed);
@@ -2143,6 +2152,25 @@ EMSCRIPTEN_KEEPALIVE void pcsx2web_stop(void)
 EMSCRIPTEN_KEEPALIVE int pcsx2web_state(void)
 {
 	return s_state.load(std::memory_order_acquire);
+}
+
+/// Pauses (1) or resumes (0) the running VM on the CPU thread. 0 if queued, -1 otherwise.
+EMSCRIPTEN_KEEPALIVE int pcsx2web_set_paused(int paused)
+{
+	if (s_state.load(std::memory_order_acquire) != WEB_STATE_RUNNING)
+		return -1;
+	const bool target = (paused != 0);
+	Host::RunOnCPUThread([target]() {
+		if (VMManager::HasValidVM())
+			VMManager::SetPaused(target);
+	});
+	return 0;
+}
+
+/// 1 while the VM is paused, 0 otherwise.
+EMSCRIPTEN_KEEPALIVE int pcsx2web_is_paused(void)
+{
+	return s_vm_paused.load(std::memory_order_acquire);
 }
 
 EMSCRIPTEN_KEEPALIVE float pcsx2web_speed(void)
@@ -2630,10 +2658,12 @@ void Host::OnVMDestroyed()
 
 void Host::OnVMPaused()
 {
+	s_vm_paused.store(1, std::memory_order_release);
 }
 
 void Host::OnVMResumed()
 {
+	s_vm_paused.store(0, std::memory_order_release);
 }
 
 void Host::OnGameChanged(const std::string& title, const std::string& elf_override, const std::string& disc_path,
