@@ -49,6 +49,7 @@
 #include "wasm/RegCache.h"
 #include "wasm/WasmEmitter.h"
 #include "wasm/WasmJitRuntime.h"
+#include "wasm/WasmVuChop.h"
 
 #include "common/Console.h"
 #include "common/Threading.h"
@@ -311,6 +312,7 @@ namespace
 			{MMI::PEXEW, MmiDesc::Shuffle, {}, 0, {8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15}},
 			{MMI::PREVH, MmiDesc::Shuffle, {}, 0, {6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9}},
 			{MMI::PROT3W, MmiDesc::Shuffle, {}, 0, {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15}},
+			{MMI::PINTEH, MmiDesc::Shuffle, {}, 0, {0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29}},
 		};
 		for (const MmiDesc& e : table)
 		{
@@ -3140,6 +3142,28 @@ namespace
 		// the VU1 JIT's (VU1JitEmit.cpp, Upper(), Clamp(), Flags()), which match VUops.cpp bit for bit, then
 		// SYNCMSFLAGS() (VUops.cpp).
 
+		static bool Cop2ChopActive()
+		{
+			return CHECK_VUADDSUBHACK && EmuConfig.Cpu.FPUFPCR.GetRoundMode() == FPRoundMode::ChopZero;
+		}
+		u32 ChopDLocal()
+		{
+			if (!m_chop_d_ok)
+			{
+				m_chop_d = m_fn.local(ValType::F64);
+				m_chop_d_ok = true;
+			}
+			return m_chop_d;
+		}
+		u32 ChopFLocal()
+		{
+			if (!m_chop_f_ok)
+			{
+				m_chop_f = m_fn.local(ValType::F32);
+				m_chop_f_ok = true;
+			}
+			return m_chop_f;
+		}
 		u32 VLocal(int i)
 		{
 			if (!m_vloc_ok[i])
@@ -3291,7 +3315,8 @@ namespace
 			m_fn.shuffle(l);
 		}
 		// Returns a v128 local holding vuDouble(VF[r]/ACC) without mutating the raw VfLocal(r).
-		u32 C2GetClampedLocal(Cop2Cache& c2, u32 r)
+		// avoid0/avoid1 pin already-acquired clamped locals for the same instruction so eviction cannot clobber them.
+		u32 C2GetClampedLocal(Cop2Cache& c2, u32 r, u32 avoid0 = ~0u, u32 avoid1 = ~0u)
 		{
 			C2EnsureVf(c2, r);
 			if (c2.clean & (1ull << r))
@@ -3301,7 +3326,9 @@ namespace
 				if (s.reg == static_cast<int>(r))
 					return s.loc;
 			}
-			const u32 idx = c2.clamped_next++ & 3;
+			u32 idx = c2.clamped_next++ & 3;
+			while (C2ClampedLoc(static_cast<int>(idx)) == avoid0 || C2ClampedLoc(static_cast<int>(idx)) == avoid1)
+				idx = c2.clamped_next++ & 3;
 			const u32 loc = C2ClampedLoc(static_cast<int>(idx));
 			m_fn.local_get(VfLocal(r));
 			m_fn.local_set(loc);
@@ -3750,13 +3777,9 @@ namespace
 					break;
 			}
 			// vuDouble and VU_MAC_UPDATE as generated here assume the VU0 overflow clamp.
-			// VuAddSubHack games (tri-Ace) need exact VU0 ChopZero rounding, which WASM SIMD128 lacks.
 			const bool fp_clamped = o.type == C2::Fmac || o.type == C2::Opmul || o.type == C2::Div ||
 									o.type == C2::Sqrt || o.type == C2::Rsqrt;
 			if (fp_clamped && !CHECK_VU_OVERFLOW(0))
-				o.type = C2::None;
-			if ((fp_clamped || o.type == C2::ITOF) && CHECK_VUADDSUBHACK &&
-				EmuConfig.Cpu.FPUFPCR.GetRoundMode() == FPRoundMode::ChopZero)
 				o.type = C2::None;
 			return o;
 		}
@@ -4094,10 +4117,55 @@ namespace
 					if (c2)
 						C2FlushFlags(*c2); // preserves W bits of VU0.macflag
 					const bool sub = !o.acc;
+					const bool chop = Cop2ChopActive();
 					const u32 r = VLocal(3);
 					static constexpr u8 yzx[16] = {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15};
 					static constexpr u8 zxy[16] = {8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15};
-					if (c2)
+					if (chop)
+					{
+						u32 a_src, b_src, c_src = VLocal(2);
+						if (c2)
+						{
+							if (sub)
+								c_src = C2GetClampedLocal(*c2, kVfAcc);
+							const u32 pin_c = sub ? c_src : ~0u;
+							a_src = C2GetClampedLocal(*c2, fs, pin_c);
+							b_src = C2GetClampedLocal(*c2, ft, pin_c, a_src);
+						}
+						else
+						{
+							a_src = VLocal(0);
+							b_src = VLocal(1);
+							LdV(Addr(&VU0.VF[fs]));
+							f.local_set(a_src);
+							Clamp(a_src);
+							LdV(Addr(&VU0.VF[ft]));
+							f.local_set(b_src);
+							Clamp(b_src);
+							if (sub)
+							{
+								LdV(Addr(&VU0.ACC));
+								f.local_set(c_src);
+								Clamp(c_src);
+							}
+						}
+						f.local_get(a_src);
+						f.local_get(a_src);
+						f.shuffle(yzx);
+						f.local_set(VLocal(0));
+						f.local_get(b_src);
+						f.local_get(b_src);
+						f.shuffle(zxy);
+						f.local_set(VLocal(1));
+						WasmJit::EmitChopMulF32x4(f, VLocal(0), VLocal(1), 0xE, VLocal(4), VLocal(5), VLocal(6));
+						if (sub)
+						{
+							f.local_set(VLocal(0));
+							WasmJit::EmitChopAddSubF32x4(
+								f, c_src, VLocal(0), true, 0xE, VLocal(4), VLocal(5), VLocal(6), VLocal(7));
+						}
+					}
+					else if (c2)
 					{
 						if (sub)
 							f.local_get(C2GetClampedLocal(*c2, kVfAcc));
@@ -4109,6 +4177,9 @@ namespace
 						f.local_get(b);
 						f.local_get(b);
 						f.shuffle(zxy);
+						SimdOp(S::F32x4Mul);
+						if (sub)
+							SimdOp(S::F32x4Sub);
 					}
 					else
 					{
@@ -4132,10 +4203,10 @@ namespace
 						f.local_get(b);
 						f.local_get(b);
 						f.shuffle(zxy);
+						SimdOp(S::F32x4Mul);
+						if (sub)
+							SimdOp(S::F32x4Sub);
 					}
-					SimdOp(S::F32x4Mul);
-					if (sub)
-						SimdOp(S::F32x4Sub);
 					f.local_set(r);
 					Flags(r, 0xE, /*keep_w=*/true);
 					if (!sub || fd != 0)
@@ -4240,6 +4311,7 @@ namespace
 					else
 						Ld32(Addr(&VU0.VF[ft].UL[ftf]));
 					f.local_set(tv);
+					const bool chop = Cop2ChopActive();
 					if (o.type == C2::Sqrt)
 					{
 						// if (vuDouble(tv) < 0.0f) statusflag |= 0x10;
@@ -4257,7 +4329,14 @@ namespace
 						f.local_get(tv);
 						FpuDouble();
 						f.f32_abs();
-						f.f32_sqrt();
+						if (chop)
+						{
+							f.f64_promote_f32();
+							f.f64_sqrt();
+							WasmJit::EmitChopRoundF64ToF32(f, ChopDLocal(), ChopFLocal(), ILocal(0));
+						}
+						else
+							f.f32_sqrt();
 						f.i32_reinterpret_f32();
 						FpuDouble();
 						f.i32_reinterpret_f32();
@@ -4353,14 +4432,35 @@ namespace
 							}
 							f.local_get(sv);
 							FpuDouble();
-							f.local_get(tv);
-							FpuDouble();
-							if (o.type == C2::Rsqrt)
+							if (chop)
 							{
-								f.f32_abs();
-								f.f32_sqrt();
+								f.f64_promote_f32();
+								f.local_get(tv);
+								FpuDouble();
+								if (o.type == C2::Rsqrt)
+								{
+									f.f32_abs();
+									f.f64_promote_f32();
+									f.f64_sqrt();
+									WasmJit::EmitChopRoundF64ToF32(f, ChopDLocal(), ChopFLocal(), ILocal(0));
+									f.f64_promote_f32();
+								}
+								else
+									f.f64_promote_f32();
+								f.f64_div();
+								WasmJit::EmitChopRoundF64ToF32(f, ChopDLocal(), ChopFLocal(), ILocal(0));
 							}
-							f.f32_div();
+							else
+							{
+								f.local_get(tv);
+								FpuDouble();
+								if (o.type == C2::Rsqrt)
+								{
+									f.f32_abs();
+									f.f32_sqrt();
+								}
+								f.f32_div();
+							}
 							f.i32_reinterpret_f32();
 							FpuDouble();
 							f.i32_reinterpret_f32();
@@ -4420,11 +4520,19 @@ namespace
 					}
 					else if (o.type == C2::ITOF)
 					{
-						SimdOp(S::F32x4ConvertI32x4S);
-						if (o.sub)
+						if (Cop2ChopActive())
 						{
-							Splat(0x3f800000u - (o.sub << 23));
-							SimdOp(S::F32x4Mul);
+							f.local_set(VLocal(0));
+							WasmJit::EmitChopItofF32x4(f, VLocal(0), o.sub, dest, VLocal(4), VLocal(5), VLocal(6));
+						}
+						else
+						{
+							SimdOp(S::F32x4ConvertI32x4S);
+							if (o.sub)
+							{
+								Splat(0x3f800000u - (o.sub << 23));
+								SimdOp(S::F32x4Mul);
+							}
 						}
 					}
 					f.local_set(r);
@@ -4478,31 +4586,69 @@ namespace
 					// applyBinaryMACOp / applyTernaryMACOp and their broadcasts (VUops.cpp).
 					C2NoteCode(c2, code);
 					const int bc = o.bc;
+					const bool chop = Cop2ChopActive();
 					const u32 r = VLocal(3);
 					if (c2)
 					{
-						if (o.k == FMADD || o.k == FMSUB)
-							f.local_get(C2GetClampedLocal(*c2, kVfAcc));
-						f.local_get(C2GetClampedLocal(*c2, fs));
-						if (bc < 0)
-							f.local_get(C2GetClampedLocal(*c2, ft));
-						else if (bc < 4)
-							C2PushBroadcast32(C2GetClampedLocal(*c2, ft), static_cast<u32>(bc));
+						if (chop)
+						{
+							const u32 a_loc = C2GetClampedLocal(*c2, fs);
+							u32 b_loc;
+							if (bc < 0)
+								b_loc = C2GetClampedLocal(*c2, ft, a_loc);
+							else if (bc < 4)
+							{
+								C2PushBroadcast32(C2GetClampedLocal(*c2, ft, a_loc), static_cast<u32>(bc));
+								f.local_set(VLocal(1));
+								b_loc = VLocal(1);
+							}
+							else
+							{
+								f.i32_const(0);
+								f.simd_mem(S::V128Load32Splat, Addr(&VU0.VI[(bc == 4) ? REG_I : REG_Q].UL), 2);
+								f.local_set(VLocal(1));
+								Clamp(VLocal(1));
+								b_loc = VLocal(1);
+							}
+							if (o.k == FMADD || o.k == FMSUB)
+							{
+								const u32 c_loc = C2GetClampedLocal(*c2, kVfAcc, a_loc, b_loc);
+								WasmJit::EmitChopMulF32x4(f, a_loc, b_loc, dest, VLocal(4), VLocal(5), VLocal(6));
+								f.local_set(VLocal(0));
+								WasmJit::EmitChopAddSubF32x4(
+									f, c_loc, VLocal(0), o.k == FMSUB, dest, VLocal(4), VLocal(5), VLocal(6), VLocal(7));
+							}
+							else if (o.k == FMUL)
+								WasmJit::EmitChopMulF32x4(f, a_loc, b_loc, dest, VLocal(4), VLocal(5), VLocal(6));
+							else
+								WasmJit::EmitChopAddSubF32x4(
+									f, a_loc, b_loc, o.k == FSUB, dest, VLocal(4), VLocal(5), VLocal(6), VLocal(7));
+						}
 						else
 						{
-							f.i32_const(0);
-							f.simd_mem(S::V128Load32Splat, Addr(&VU0.VI[(bc == 4) ? REG_I : REG_Q].UL), 2);
-							f.local_set(VLocal(1));
-							Clamp(VLocal(1));
-							f.local_get(VLocal(1));
+							if (o.k == FMADD || o.k == FMSUB)
+								f.local_get(C2GetClampedLocal(*c2, kVfAcc));
+							f.local_get(C2GetClampedLocal(*c2, fs));
+							if (bc < 0)
+								f.local_get(C2GetClampedLocal(*c2, ft));
+							else if (bc < 4)
+								C2PushBroadcast32(C2GetClampedLocal(*c2, ft), static_cast<u32>(bc));
+							else
+							{
+								f.i32_const(0);
+								f.simd_mem(S::V128Load32Splat, Addr(&VU0.VI[(bc == 4) ? REG_I : REG_Q].UL), 2);
+								f.local_set(VLocal(1));
+								Clamp(VLocal(1));
+								f.local_get(VLocal(1));
+							}
+							if (o.k == FMADD || o.k == FMSUB)
+							{
+								SimdOp(S::F32x4Mul);
+								SimdOp(o.k == FMADD ? S::F32x4Add : S::F32x4Sub);
+							}
+							else
+								SimdOp(o.k == FADD ? S::F32x4Add : o.k == FSUB ? S::F32x4Sub : S::F32x4Mul);
 						}
-						if (o.k == FMADD || o.k == FMSUB)
-						{
-							SimdOp(S::F32x4Mul);
-							SimdOp(o.k == FMADD ? S::F32x4Add : S::F32x4Sub);
-						}
-						else
-							SimdOp(o.k == FADD ? S::F32x4Add : o.k == FSUB ? S::F32x4Sub : S::F32x4Mul);
 						f.local_set(r);
 						C2RecordFmacFlags(*c2, r, dest);
 						if (o.acc || fd != 0)
@@ -4526,7 +4672,25 @@ namespace
 					}
 					f.local_set(b);
 					Clamp(b);
-					if (o.k == FMADD || o.k == FMSUB)
+					if (chop)
+					{
+						if (o.k == FMADD || o.k == FMSUB)
+						{
+							LdV(Addr(&VU0.ACC));
+							f.local_set(c);
+							Clamp(c);
+							WasmJit::EmitChopMulF32x4(f, a, b, dest, VLocal(4), VLocal(5), VLocal(6));
+							f.local_set(a);
+							WasmJit::EmitChopAddSubF32x4(
+								f, c, a, o.k == FMSUB, dest, VLocal(4), VLocal(5), VLocal(6), VLocal(7));
+						}
+						else if (o.k == FMUL)
+							WasmJit::EmitChopMulF32x4(f, a, b, dest, VLocal(4), VLocal(5), VLocal(6));
+						else
+							WasmJit::EmitChopAddSubF32x4(
+								f, a, b, o.k == FSUB, dest, VLocal(4), VLocal(5), VLocal(6), VLocal(7));
+					}
+					else if (o.k == FMADD || o.k == FMSUB)
 					{
 						LdV(Addr(&VU0.ACC));
 						f.local_set(c);
@@ -6188,6 +6352,8 @@ namespace
 		bool m_iloc_ok[4] = {};
 		bool m_t_ok = false;
 		bool m_vloc_ok[8] = {};
+		u32 m_chop_d = 0, m_chop_f = 0;
+		bool m_chop_d_ok = false, m_chop_f_ok = false;
 		u32 m_v, m_k;
 		u32 m_hb = 0; // EmitMemoryRun(): a host address
 		bool m_hb_ok = false;

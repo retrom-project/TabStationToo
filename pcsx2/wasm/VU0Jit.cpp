@@ -114,6 +114,7 @@ namespace VU0Jit
 			uptr m_key_micro = 0;
 			bool m_key_overflow = false;
 			bool m_key_hack = false;
+			bool m_key_chop = false;
 
 			std::unique_ptr<RunState> m_ls_start, m_ls_jit, m_ls_ref;
 			u64 m_ls_runs = 0, m_ls_diffs = 0;
@@ -414,18 +415,20 @@ namespace VU0Jit
 
 	void State::Execute(u32 cycles)
 	{
-		// Settings generated code depends on (VU1JitEmit.cpp): both overflow clamps, the ADDi hack, the memory.
-		// VuAddSubHack games (tri-Ace) need exact VU0 ChopZero rounding, which WASM SIMD128 lacks; use InterpVU0.
-		if (!EmuConfig.Cpu.Recompiler.vu0Overflow || !EmuConfig.Cpu.Recompiler.vu1Overflow || !m_usable ||
-			(EmuConfig.Gamefixes.VuAddSubHack && EmuConfig.Cpu.VU0FPCR.GetRoundMode() == FPRoundMode::ChopZero))
+		// Settings generated code depends on (VU1JitEmit.cpp): both overflow clamps, the ADDi hack, ChopZero mode,
+		// and the micro memory pointer.
+		if (!EmuConfig.Cpu.Recompiler.vu0Overflow || !EmuConfig.Cpu.Recompiler.vu1Overflow || !m_usable)
 			return CpuIntVU0.Execute(cycles);
+		const bool chop = EmuConfig.Gamefixes.VuAddSubHack &&
+			EmuConfig.Cpu.VU0FPCR.GetRoundMode() == FPRoundMode::ChopZero;
 		if (m_key_micro != reinterpret_cast<uptr>(VU0.Micro) || m_key_overflow != EmuConfig.Cpu.Recompiler.vu0Overflow ||
-			m_key_hack != EmuConfig.Gamefixes.VuAddSubHack)
+			m_key_hack != EmuConfig.Gamefixes.VuAddSubHack || m_key_chop != chop)
 		{
 			Flush();
 			m_key_micro = reinterpret_cast<uptr>(VU0.Micro);
 			m_key_overflow = EmuConfig.Cpu.Recompiler.vu0Overflow;
 			m_key_hack = EmuConfig.Gamefixes.VuAddSubHack;
+			m_key_chop = chop;
 		}
 		if (m_dirty)
 		{

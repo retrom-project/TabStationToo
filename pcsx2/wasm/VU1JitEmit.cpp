@@ -8,6 +8,7 @@
 #include "MTVU.h"
 #include "VUops.h"
 #include "WasmEmitter.h"
+#include "WasmVuChop.h"
 
 #include <emscripten/emscripten.h>
 
@@ -325,6 +326,8 @@ namespace VU1Jit
 				: m_out(out)
 				, R(vu ? VU1 : VU0)
 				, m_vu(vu)
+				, m_chop(vu == 0 && EmuConfig.Gamefixes.VuAddSubHack &&
+						 EmuConfig.Cpu.VU0FPCR.GetRoundMode() == FPRoundMode::ChopZero)
 				, m_f(1)
 			{
 				if (use)
@@ -340,6 +343,11 @@ namespace VU1Jit
 					v = m_f.local(ValType::V128);
 				for (u32& i : m_i)
 					i = m_f.local(ValType::I32);
+				if (m_chop)
+				{
+					m_chop_d = m_f.local(ValType::F64);
+					m_chop_f = m_f.local(ValType::F32);
+				}
 				m_hc_old = m_f.local(ValType::I32);
 				m_hc_new = m_f.local(ValType::I32);
 				m_hs = m_f.local(ValType::V128);
@@ -968,6 +976,8 @@ namespace VU1Jit
 			CompiledBlock* m_out;
 			VURegs& R;
 			int m_vu;
+			bool m_chop;
+			u32 m_chop_d = 0, m_chop_f = 0;
 			Module m_m;
 			Function m_f;
 			u32 m_type_run;
@@ -1737,17 +1747,26 @@ namespace VU1Jit
 				}
 				case U::ITOF0: case U::ITOF4: case U::ITOF12: case U::ITOF15:
 				{
-					// intToFloat (VUops.cpp:898-904)
+					// intToFloat (VUops.cpp:898-904) / intToFloatChop (VUops.cpp:1023-1030)
 					if (ft == 0)
 						return true;
 					const u32 off = (p.ins.up == U::ITOF0) ? 0 : (p.ins.up == U::ITOF4) ? 4 : (p.ins.up == U::ITOF12) ? 12 : 15;
 					const u32 r = m_v[1];
-					VF(fs);
-					Simd(Simd::F32x4ConvertI32x4S);
-					if (off)
+					if (m_chop)
 					{
-						Splat(0x3f800000u - (off << 23));
-						Simd(Simd::F32x4Mul);
+						VF(fs);
+						m_f.local_set(m_v[0]);
+						EmitChopItofF32x4(m_f, m_v[0], off, dest, m_v[4], m_v[5], m_v[6]);
+					}
+					else
+					{
+						VF(fs);
+						Simd(Simd::F32x4ConvertI32x4S);
+						if (off)
+						{
+							Splat(0x3f800000u - (off << 23));
+							Simd(Simd::F32x4Mul);
+						}
 					}
 					m_f.local_set(r);
 					SetVF(ft, r, dest);
@@ -1907,19 +1926,38 @@ namespace VU1Jit
 					ClampedVF(fs, 0xE, a);
 					ClampedVF(ft, 0xE, b);
 					if (sub)
-					{
 						ClampedVF(ACC_INDEX, 0xE, c);
-						m_f.local_get(c);
+					if (m_chop)
+					{
+						m_f.local_get(a);
+						m_f.local_get(a);
+						m_f.shuffle(yzx);
+						m_f.local_set(a);
+						m_f.local_get(b);
+						m_f.local_get(b);
+						m_f.shuffle(zxy);
+						m_f.local_set(b);
+						EmitChopMulF32x4(m_f, a, b, 0xE, m_v[4], m_v[5], m_v[6]);
+						if (sub)
+						{
+							m_f.local_set(a);
+							EmitChopAddSubF32x4(m_f, c, a, true, 0xE, m_v[4], m_v[5], m_v[6], m_v[7]);
+						}
 					}
-					m_f.local_get(a);
-					m_f.local_get(a);
-					m_f.shuffle(yzx);
-					m_f.local_get(b);
-					m_f.local_get(b);
-					m_f.shuffle(zxy);
-					Simd(Simd::F32x4Mul);
-					if (sub)
-						Simd(Simd::F32x4Sub);
+					else
+					{
+						if (sub)
+							m_f.local_get(c);
+						m_f.local_get(a);
+						m_f.local_get(a);
+						m_f.shuffle(yzx);
+						m_f.local_get(b);
+						m_f.local_get(b);
+						m_f.shuffle(zxy);
+						Simd(Simd::F32x4Mul);
+						if (sub)
+							Simd(Simd::F32x4Sub);
+					}
 					m_f.local_set(r);
 					// Lazily (see m_pr): the raw x, y and z with the previous raw w, MAC's w bits and the bits above 16
 					// kept explicit, and the status of those w bits explicit.
@@ -1982,7 +2020,21 @@ namespace VU1Jit
 				m_f.local_set(b);
 				Clamp(b);
 			}
-			if (k == MADD || k == MSUB)
+			if (m_chop)
+			{
+				if (k == MADD || k == MSUB)
+				{
+					ClampedVF(ACC_INDEX, dest, c);
+					EmitChopMulF32x4(m_f, a, b, dest, m_v[4], m_v[5], m_v[6]);
+					m_f.local_set(a);
+					EmitChopAddSubF32x4(m_f, c, a, k == MSUB, dest, m_v[4], m_v[5], m_v[6], m_v[7]);
+				}
+				else if (k == MUL)
+					EmitChopMulF32x4(m_f, a, b, dest, m_v[4], m_v[5], m_v[6]);
+				else
+					EmitChopAddSubF32x4(m_f, a, b, k == SUB, dest, m_v[4], m_v[5], m_v[6], m_v[7]);
+			}
+			else if (k == MADD || k == MSUB)
 			{
 				ClampedVF(ACC_INDEX, dest, c);
 				m_f.local_get(c);
@@ -2293,7 +2345,14 @@ namespace VU1Jit
 						negative_status();
 						set_q([&] {
 							abs_ft();
-							m_f.f32_sqrt();
+							if (m_chop)
+							{
+								m_f.f64_promote_f32();
+								m_f.f64_sqrt();
+								EmitChopRoundF64ToF32(m_f, m_chop_d, m_chop_f, m_i[3]);
+							}
+							else
+								m_f.f32_sqrt();
 							m_f.i32_reinterpret_f32();
 							ScalarDouble();
 						});
@@ -2332,18 +2391,42 @@ namespace VU1Jit
 							m_f.local_get(s);
 							ScalarDouble();
 							m_f.f32_reinterpret_i32();
-							if (p.ins.lo == L::DIV)
+							if (m_chop)
 							{
-								m_f.local_get(t);
-								ScalarDouble();
-								m_f.f32_reinterpret_i32();
+								m_f.f64_promote_f32();
+								if (p.ins.lo == L::DIV)
+								{
+									m_f.local_get(t);
+									ScalarDouble();
+									m_f.f32_reinterpret_i32();
+									m_f.f64_promote_f32();
+								}
+								else
+								{
+									abs_ft();
+									m_f.f64_promote_f32();
+									m_f.f64_sqrt();
+									EmitChopRoundF64ToF32(m_f, m_chop_d, m_chop_f, m_i[3]);
+									m_f.f64_promote_f32();
+								}
+								m_f.f64_div();
+								EmitChopRoundF64ToF32(m_f, m_chop_d, m_chop_f, m_i[3]);
 							}
 							else
 							{
-								abs_ft();
-								m_f.f32_sqrt();
+								if (p.ins.lo == L::DIV)
+								{
+									m_f.local_get(t);
+									ScalarDouble();
+									m_f.f32_reinterpret_i32();
+								}
+								else
+								{
+									abs_ft();
+									m_f.f32_sqrt();
+								}
+								m_f.f32_div();
 							}
-							m_f.f32_div();
 							m_f.i32_reinterpret_f32();
 							ScalarDouble();
 						});
