@@ -33,6 +33,7 @@ jobs:
           git fetch origin "refs/tags/$GITHUB_REF_NAME:$remote_tag_ref"
           test "$(git cat-file -t "$remote_tag_ref")" = tag
           test "$(git rev-list -n 1 "$remote_tag_ref")" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git fetch --no-tags origin retrom/gd76ba9ff3e94
           git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
           git merge-base --is-ancestor d76ba9ff3e94093e6982408f08329b40cb553141 "$GITHUB_SHA"
@@ -54,6 +55,7 @@ jobs:
           git init -q ~/emsdk
           git -C ~/emsdk fetch -q --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK_COMMIT"
           git -C ~/emsdk checkout -q --detach FETCH_HEAD
+          test "$(git -C ~/emsdk rev-parse HEAD)" = "$EMSDK_COMMIT"
           ~/emsdk/emsdk install "$EMSCRIPTEN_VERSION"
           ~/emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
       - name: Restore third-party WASM dependencies
@@ -72,13 +74,20 @@ jobs:
         run: python3 -B -m unittest discover -s .github/rpg-runtime -p 'test_*.py'
       - name: Build release assets
         env:
-          EMSDK_ROOT: /home/runner/emsdk
           DEPS_WASM_DIR: ${{ github.workspace }}/deps-wasm
-          CMAKE_BIN: /home/runner/.local/bin/cmake
         run: |
+          export EMSDK_ROOT="$HOME/emsdk"
+          export CMAKE_BIN="$HOME/.local/bin/cmake"
           mkdir "$RUNNER_TEMP/pcsx2-candidate"
           bash .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/pcsx2-candidate"
-          python3 .github/rpg-runtime/release.py --candidate "$RUNNER_TEMP/pcsx2-candidate" --output "$RUNNER_TEMP/pcsx2-release" --tag "$GITHUB_REF_NAME"
+          python3 -B .github/rpg-runtime/release.py --candidate "$RUNNER_TEMP/pcsx2-candidate" --output "$RUNNER_TEMP/pcsx2-release" --tag "$GITHUB_REF_NAME"
+      - name: Smoke test WebAssembly core in headless Chrome
+        run: |
+          source ~/emsdk/emsdk_env.sh >/dev/null
+          python3 tools/wasm/assemble-site.py --build-dir .retrom-build/web --out "$RUNNER_TEMP/site"
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version
+          "$EMSDK_NODE" tools/wasm/smoke-test.mjs --site "$RUNNER_TEMP/site" --chrome "$chrome" --headers -- --no-sandbox
       - name: Publish immutable release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,4 +95,4 @@ jobs:
         run: |
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/pcsx2-release/"* --verify-tag --generate-notes "${flags[@]}"
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/pcsx2-release/"* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}"

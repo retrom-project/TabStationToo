@@ -38,6 +38,7 @@ jobs:
           git init -q ~/emsdk
           git -C ~/emsdk fetch -q --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK_COMMIT"
           git -C ~/emsdk checkout -q --detach FETCH_HEAD
+          test "$(git -C ~/emsdk rev-parse HEAD)" = "$EMSDK_COMMIT"
           ~/emsdk/emsdk install "$EMSCRIPTEN_VERSION"
           ~/emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
       - name: Restore third-party WASM dependencies
@@ -54,14 +55,29 @@ jobs:
           rm -rf deps-build-wasm
       - name: Run release metadata unit tests
         run: python3 -B -m unittest discover -s .github/rpg-runtime -p 'test_*.py'
-      - name: Build and test Retrom core candidate
+      - name: Build, verify determinism, and test Retrom core candidate
         env:
-          EMSDK_ROOT: /home/runner/emsdk
           DEPS_WASM_DIR: ${{ github.workspace }}/deps-wasm
-          CMAKE_BIN: /home/runner/.local/bin/cmake
         run: |
+          export EMSDK_ROOT="$HOME/emsdk"
+          export CMAKE_BIN="$HOME/.local/bin/cmake"
           mkdir "$RUNNER_TEMP/pcsx2-candidate"
           bash .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/pcsx2-candidate"
+          python3 -B .github/rpg-runtime/release.py \
+            --candidate "$RUNNER_TEMP/pcsx2-candidate" \
+            --output "$RUNNER_TEMP/pcsx2-release-check" \
+            --tag "retrom-core-gd76ba9ff3e94-r1-rc.1"
+          rm -f .retrom-build/web/bin/pcsx2-wasm.js .retrom-build/web/bin/pcsx2-wasm.wasm .retrom-build/web/bin/pcsx2-wasm.data
+          mkdir "$RUNNER_TEMP/pcsx2-candidate-repeat"
+          bash .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/pcsx2-candidate-repeat"
+          diff -ru "$RUNNER_TEMP/pcsx2-candidate" "$RUNNER_TEMP/pcsx2-candidate-repeat"
+      - name: Smoke test WebAssembly core in headless Chrome
+        run: |
+          source ~/emsdk/emsdk_env.sh >/dev/null
+          python3 tools/wasm/assemble-site.py --build-dir .retrom-build/web --out "$RUNNER_TEMP/site"
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version
+          "$EMSDK_NODE" tools/wasm/smoke-test.mjs --site "$RUNNER_TEMP/site" --chrome "$chrome" --headers -- --no-sandbox
       - uses: actions/upload-artifact@v4
         with:
           name: pcsx2-core-candidate
