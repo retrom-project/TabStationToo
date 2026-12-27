@@ -83,6 +83,9 @@ extern bool vtlb_IsFaultingPC(u32 guest_pc);
 
 //Memory functions
 
+extern int vtlb_CheckCache(u32 addr);
+extern mem32_t vtlb_memFetch32(u32 addr);
+
 template< typename DataType >
 extern DataType vtlb_memRead(u32 mem);
 extern RETURNS_R128 vtlb_memRead128(u32 mem);

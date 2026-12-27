@@ -13,6 +13,18 @@ macro(add_pcsx2_test target)
 		)
 	endif()
 
+	if(EMSCRIPTEN)
+		target_link_options(${target} PRIVATE
+			"-pthread"
+			"-sENVIRONMENT=node"
+			"-sNODERAWFS=1"
+			"-sPROXY_TO_PTHREAD=1"
+			"-sEXIT_RUNTIME=1"
+			"-sSTACK_SIZE=4MB"
+			"-sDEFAULT_PTHREAD_STACK_SIZE=2MB"
+		)
+	endif()
+
 	add_dependencies(unittests ${target})
 	add_test(NAME ${target} COMMAND ${target})
 

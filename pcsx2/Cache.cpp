@@ -3,7 +3,12 @@
 
 #include "Common.h"
 #include "Cache.h"
+#include "Memory.h"
+#include "SaveState.h"
 #include "vtlb.h"
+
+#include <atomic>
+#include <cstring>
 
 #ifdef ARCH_WASM
 #include "wasm/CodeWrites.h"
@@ -124,7 +129,7 @@ namespace
 			CACHE_LOG("Write back at %zx", target);
 			if (tag.isValidPFN())
 			{
-				*reinterpret_cast<CacheData*>(target) = data;
+				std::memcpy(reinterpret_cast<void*>(target), &data, sizeof(data));
 #ifdef ARCH_WASM
 				CodeWrites::NoteSmall(reinterpret_cast<void*>(target), sizeof(data));
 #endif
@@ -180,7 +185,224 @@ namespace
 	};
 
 	static Cache cache = {};
+	static std::atomic<bool> s_auto_ee_cache{false};
+
+	constexpr u32 kCacheStateMagic = 0x45454348u; // "EECH"
+	constexpr u32 kCacheStateVersion = 1u;
+
+	enum CacheRegion : u8
+	{
+		CacheRegion_None = 0,
+		CacheRegion_Main = 1,
+		CacheRegion_Rom = 2,
+		CacheRegion_Rom1 = 3,
+		CacheRegion_Rom2 = 4,
+		CacheRegion_Scratch = 5,
+	};
+
+	struct SerializedCacheHeader
+	{
+		u32 magic;
+		u32 version;
+		u8 auto_enabled;
+		u8 reserved[3];
+	};
+	static_assert(sizeof(SerializedCacheHeader) == 12);
+
+	struct SerializedCacheLine
+	{
+		u32 flags;
+		u8 region;
+		u8 reserved[3];
+		u32 offset;
+		u8 data[64];
+	};
+	static_assert(sizeof(SerializedCacheLine) == 76);
+
+	bool EncodeCacheHostAddr(uptr host_addr, u8* out_region, u32* out_offset)
+	{
+		if (!eeMem)
+			return false;
+		const auto try_region = [&](const void* base, u32 size, CacheRegion id) -> bool {
+			const uptr start = reinterpret_cast<uptr>(base);
+			if (host_addr >= start && host_addr < start + size && ((host_addr - start) & 0xFFFu) == 0)
+			{
+				*out_region = id;
+				*out_offset = static_cast<u32>(host_addr - start);
+				return true;
+			}
+			return false;
+		};
+		return try_region(eeMem->Main, Ps2MemSize::ExposedRam, CacheRegion_Main) ||
+			   try_region(eeMem->ROM, Ps2MemSize::Rom, CacheRegion_Rom) ||
+			   try_region(eeMem->ROM1, Ps2MemSize::Rom1, CacheRegion_Rom1) ||
+			   try_region(eeMem->ROM2, Ps2MemSize::Rom2, CacheRegion_Rom2) ||
+			   try_region(eeMem->Scratch, Ps2MemSize::Scratch, CacheRegion_Scratch);
+	}
+
+	bool DecodeCacheHostAddr(u8 region, u32 offset, uptr* out_host_addr)
+	{
+		if (region == CacheRegion_None)
+		{
+			*out_host_addr = 0;
+			return offset == 0;
+		}
+		if (!eeMem || (offset & 0xFFFu) != 0)
+			return false;
+		switch (region)
+		{
+			case CacheRegion_Main:
+				if (offset >= Ps2MemSize::ExposedRam)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->Main) + offset;
+				return true;
+			case CacheRegion_Rom:
+				if (offset >= Ps2MemSize::Rom)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->ROM) + offset;
+				return true;
+			case CacheRegion_Rom1:
+				if (offset >= Ps2MemSize::Rom1)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->ROM1) + offset;
+				return true;
+			case CacheRegion_Rom2:
+				if (offset >= Ps2MemSize::Rom2)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->ROM2) + offset;
+				return true;
+			case CacheRegion_Scratch:
+				if (offset >= Ps2MemSize::Scratch)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->Scratch) + offset;
+				return true;
+			default:
+				return false;
+		}
+	}
+	bool IsRomCacheRegion(u8 region)
+	{
+		return region == CacheRegion_Rom || region == CacheRegion_Rom1 || region == CacheRegion_Rom2;
+	}
 } // namespace
+
+bool IsAutoEECacheEnabled()
+{
+	return s_auto_ee_cache.load(std::memory_order_relaxed);
+}
+
+void SetAutoEECache(bool enabled)
+{
+	s_auto_ee_cache.store(enabled, std::memory_order_release);
+}
+
+void ResetAutoEECache()
+{
+	s_auto_ee_cache.store(false, std::memory_order_release);
+}
+
+void FreezeCacheState(SaveStateBase& writer)
+{
+	SerializedCacheHeader hdr = {};
+	hdr.magic = kCacheStateMagic;
+	hdr.version = kCacheStateVersion;
+	hdr.auto_enabled = IsAutoEECacheEnabled() ? 1u : 0u;
+	writer.FreezeMem(&hdr, sizeof(hdr));
+
+	for (int s = 0; s < 64; ++s)
+	{
+		for (int w = 0; w < 2; ++w)
+		{
+			const CacheTag& tag = cache.sets[s].tags[w];
+			SerializedCacheLine entry = {};
+			entry.flags = static_cast<u32>(tag.rawValue & CacheTag::ALL_BITS);
+			if (tag.isValid() && tag.isValidPFN())
+			{
+				if (!EncodeCacheHostAddr(tag.addr(), &entry.region, &entry.offset))
+				{
+					entry.region = CacheRegion_None;
+					entry.offset = 0;
+					entry.flags &= ~static_cast<u32>(CacheTag::VALID_FLAG | CacheTag::DIRTY_FLAG | 0x800u);
+				}
+				else if (IsRomCacheRegion(entry.region))
+				{
+					entry.flags &= ~static_cast<u32>(CacheTag::DIRTY_FLAG);
+				}
+			}
+			else
+			{
+				entry.region = CacheRegion_None;
+				entry.offset = 0;
+				entry.flags &= ~static_cast<u32>(CacheTag::VALID_FLAG | CacheTag::DIRTY_FLAG | 0x800u);
+			}
+			std::memcpy(entry.data, cache.sets[s].data[w].bytes, sizeof(entry.data));
+			writer.FreezeMem(&entry, sizeof(entry));
+		}
+	}
+}
+
+bool UnfreezeCacheState(const u8* data, size_t size)
+{
+	const auto fail = []() -> bool {
+		resetCache();
+		ResetAutoEECache();
+		return false;
+	};
+
+	constexpr size_t kExpectedSize = sizeof(SerializedCacheHeader) + 64u * 2u * sizeof(SerializedCacheLine);
+	if (!data || size != kExpectedSize)
+		return fail();
+
+	SerializedCacheHeader hdr = {};
+	std::memcpy(&hdr, data, sizeof(hdr));
+	if (hdr.magic != kCacheStateMagic || hdr.version != kCacheStateVersion)
+		return fail();
+
+	Cache restored = {};
+	const u8* cursor = data + sizeof(hdr);
+	for (int s = 0; s < 64; ++s)
+	{
+		for (int w = 0; w < 2; ++w)
+		{
+			SerializedCacheLine entry = {};
+			std::memcpy(&entry, cursor, sizeof(entry));
+			cursor += sizeof(entry);
+
+			if ((entry.flags & ~static_cast<u32>(CacheTag::ALL_BITS)) != 0)
+				return fail();
+
+			const u32 flags = entry.flags & static_cast<u32>(CacheTag::ALL_BITS);
+			const bool has_valid_pfn = (flags & 0x800u) != 0;
+			const bool has_valid = (flags & CacheTag::VALID_FLAG) != 0;
+			const bool has_dirty = (flags & CacheTag::DIRTY_FLAG) != 0;
+
+			if (entry.region == CacheRegion_None)
+			{
+				if (has_valid_pfn || has_valid || has_dirty)
+					return fail();
+			}
+			else
+			{
+				if (!has_valid_pfn)
+					return fail();
+				if (has_dirty && IsRomCacheRegion(entry.region))
+					return fail();
+			}
+
+			uptr host_addr = 0;
+			if (!DecodeCacheHostAddr(entry.region, entry.offset, &host_addr))
+				return fail();
+
+			restored.sets[s].tags[w].rawValue =
+				(host_addr & ~static_cast<uptr>(CacheTag::ALL_BITS)) | flags;
+			std::memcpy(restored.sets[s].data[w].bytes, entry.data, sizeof(entry.data));
+		}
+	}
+
+	cache = restored;
+	SetAutoEECache(hdr.auto_enabled != 0 || !EmuConfig.Cpu.Recompiler.EnableEECache);
+	return true;
+}
 
 void resetCache()
 {
@@ -270,7 +492,7 @@ static int getFreeCache(u32 mem, int* way, bool validPFN)
 	return setIdx;
 }
 
-template <bool Write, int Bytes>
+template <bool Write, bool Align16>
 void* prepareCacheAccess(u32 mem, int* way, int* idx, bool validPFN = true)
 {
 	*way = 0;
@@ -278,18 +500,30 @@ void* prepareCacheAccess(u32 mem, int* way, int* idx, bool validPFN = true)
 	CacheLine line = cache.lineAt(*idx, *way);
 	if (Write)
 		line.tag.setDirty();
-	u32 aligned = mem & ~(Bytes - 1);
-	return &line.data.bytes[aligned & 0x3f];
+	const u32 offset = Align16 ? (mem & 0x30u) : (mem & 0x3fu);
+	return &line.data.bytes[offset];
 }
 
 template <typename Int>
 void writeCache(u32 mem, Int value, bool validPFN)
 {
+	if constexpr (sizeof(Int) > 1)
+	{
+		if ((mem & 0x3fu) + sizeof(Int) > 64u) [[unlikely]]
+		{
+			u8 bytes[sizeof(Int)];
+			std::memcpy(bytes, &value, sizeof(Int));
+			for (size_t i = 0; i < sizeof(Int); ++i)
+				writeCache8(mem + static_cast<u32>(i), bytes[i], validPFN);
+			return;
+		}
+	}
+
 	int way, idx;
-	void* addr = prepareCacheAccess<true, sizeof(Int)>(mem, &way, &idx, validPFN);
+	void* addr = prepareCacheAccess<true, false>(mem, &way, &idx, validPFN);
 
 	CACHE_LOG("writeCache%d %8.8x adding to %d, way %d, value %llx", 8 * sizeof(value), mem, idx, way, value);
-	*reinterpret_cast<Int*>(addr) = value;
+	std::memcpy(addr, &value, sizeof(Int));
 }
 
 void writeCache8(u32 mem, u8 value, bool validPFN)
@@ -315,19 +549,33 @@ void writeCache64(u32 mem, const u64 value, bool validPFN)
 void writeCache128(u32 mem, const mem128_t* value, bool validPFN)
 {
 	int way, idx;
-	void* addr = prepareCacheAccess<true, sizeof(mem128_t)>(mem, &way, &idx, validPFN);
+	void* addr = prepareCacheAccess<true, true>(mem, &way, &idx, validPFN);
 
 	CACHE_LOG("writeCache128 %8.8x adding to %d, way %x, lo %llx, hi %llx", mem, idx, way, value->lo, value->hi);
-	*reinterpret_cast<mem128_t*>(addr) = *value;
+	std::memcpy(addr, value, sizeof(mem128_t));
 }
 
 template <typename Int>
 Int readCache(u32 mem, bool validPFN)
 {
-	int way, idx;
-	void* addr = prepareCacheAccess<false, sizeof(Int)>(mem, &way, &idx, validPFN);
+	if constexpr (sizeof(Int) > 1)
+	{
+		if ((mem & 0x3fu) + sizeof(Int) > 64u) [[unlikely]]
+		{
+			u8 bytes[sizeof(Int)];
+			for (size_t i = 0; i < sizeof(Int); ++i)
+				bytes[i] = readCache8(mem + static_cast<u32>(i), validPFN);
+			Int value;
+			std::memcpy(&value, bytes, sizeof(Int));
+			return value;
+		}
+	}
 
-	Int value = *reinterpret_cast<Int*>(addr);
+	int way, idx;
+	void* addr = prepareCacheAccess<false, false>(mem, &way, &idx, validPFN);
+
+	Int value;
+	std::memcpy(&value, addr, sizeof(Int));
 	CACHE_LOG("readCache%d %8.8x from %d, way %d, value %llx", 8 * sizeof(value), mem, idx, way, value);
 	return value;
 }
@@ -356,7 +604,7 @@ u64 readCache64(u32 mem, bool validPFN)
 RETURNS_R128 readCache128(u32 mem, bool validPFN)
 {
 	int way, idx;
-	void* addr = prepareCacheAccess<false, sizeof(mem128_t)>(mem, &way, &idx, validPFN);
+	void* addr = prepareCacheAccess<false, true>(mem, &way, &idx, validPFN);
 	r128 value = r128_load(addr);
 	u64* vptr = reinterpret_cast<u64*>(&value);
 	CACHE_LOG("readCache128 %8.8x from %d, way %d, lo %llx, hi %llx", mem, idx, way, vptr[0], vptr[1]);

@@ -56,7 +56,7 @@ static __fi void intBranchTest()
 	if (static_cast<s64>(cpuRegs.cycle - cpuRegs.nextEventCycle) >= 0)
 		intEventTest();
 
-	if (intBiosHooksActive)
+	if (intBiosHooksActive && !VMManager::Internal::HasBootedELF())
 		intTestBiosHooks();
 #else
 	intEventTest();
@@ -213,8 +213,8 @@ static void execI()
 	// and it expects the PC counter to be pre-incremented
 	cpuRegs.pc += 4;
 
-	// interprete instruction
-	cpuRegs.code = memRead32( pc );
+	// interprete instruction (I-fetch bypasses EE Data Cache, matching hardware and EEJit)
+	cpuRegs.code = vtlb_memFetch32( pc );
 
 	const OPCODE& opcode = GetCurrentInstruction();
 #if 0
@@ -314,6 +314,10 @@ static void doBranch( u32 target )
 	_doBranch_shared( target );
 	intUpdateCPUCycles();
 	intBranchTest();
+#ifdef ARCH_WASM
+	if (EEJit::IsInExecute() && EEJit::IsFlushPending()) [[unlikely]]
+		Cpu->CancelInstruction();
+#endif
 }
 
 void intDoBranch(u32 target)
@@ -325,6 +329,10 @@ void intDoBranch(u32 target)
 	{
 		intUpdateCPUCycles();
 		intBranchTest();
+#ifdef ARCH_WASM
+		if (EEJit::IsInExecute() && EEJit::IsFlushPending()) [[unlikely]]
+			Cpu->CancelInstruction();
+#endif
 	}
 }
 
@@ -333,7 +341,7 @@ void intSetBranch()
 	branch2 = /*cpuRegs.branch =*/ 1;
 #ifdef ARCH_WASM
 	// ERET, which is how the BIOS enters an ELF.
-	if (intBiosHooksActive)
+	if (intBiosHooksActive && !VMManager::Internal::HasBootedELF())
 		intTestBiosHooks();
 #endif
 }
@@ -720,13 +728,18 @@ static void intExecute()
 	if (fastjmp_set(&intJmpBuf) != 0)
 	{
 		intBiosHooksActive = false;
+		EEJit::SetExecuting(false);
 		return;
 	}
 
 	intLoadBiosHooks();
 
 	if (EEJit::g_mode)
+	{
+		EEJit::SetExecuting(true);
 		EEJit::Execute(); // returns only if the JIT had to stop
+		EEJit::SetExecuting(false);
+	}
 
 	while (true)
 	{
@@ -766,17 +779,31 @@ void intJitBranchEnd(u32 target)
 	_doBranch_afterDelaySlot(target);
 	intUpdateCPUCycles();
 	intBranchTest();
+	if (EEJit::IsFlushPending()) [[unlikely]]
+		Cpu->CancelInstruction();
 }
 
 // The test of BEQ/BNE not taken and of likely branches not taken.
 void intJitBranchTest()
 {
 	intBranchTest();
+	if (EEJit::IsFlushPending()) [[unlikely]]
+		Cpu->CancelInstruction();
 }
 
 void intJitStraightLineTest()
 {
 	intTestEventsInStraightLineCode();
+}
+
+void intJitForceBranchEndSlowPath()
+{
+	intBiosHooksActive = true;
+}
+
+void intJitRestoreBiosHooks()
+{
+	intLoadBiosHooks();
 }
 #else
 static void intExecute()

@@ -1513,7 +1513,8 @@ namespace EmuFolders
 #define REC_VU1 false
 #endif
 #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
-#define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache)
+extern bool IsAutoEECacheEnabled();
+#define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache || IsAutoEECacheEnabled())
 #ifdef ARCH_WASM
 // Interpreters only, and fastmem needs aliased mappings that wasm cannot make.
 #define CHECK_EEREC false
