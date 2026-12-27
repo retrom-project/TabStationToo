@@ -64,6 +64,9 @@ static void PreLoadPrep()
 	// clear protected pages, since we don't want to fault loading EE memory
 	mmap_ResetBlockTracking();
 
+	resetCache();
+	ResetAutoEECache();
+
 	VMManager::Internal::ClearCPUExecutionCaches();
 }
 
@@ -72,7 +75,9 @@ static void PostLoadPrep()
 #ifdef ARCH_WASM
 	CodeWrites::NoteAll();
 #endif
-	resetCache();
+	// Preserve restored cachedTlbs across UnmapTLB/MapTLB since UnmapTLB removes matching entries
+	// while MapTLB does not re-add them (only WriteTLB does).
+	const cachedTlbs_t saved_cached_tlbs = cachedTlbs;
 //	WriteCP0Status(cpuRegs.CP0.n.Status.val);
 	for (int i = 0; i < 48; i++)
 	{
@@ -82,6 +87,7 @@ static void PostLoadPrep()
 			MapTLB(tlb[i], i);
 		}
 	}
+	cachedTlbs = saved_cached_tlbs;
 
 	if (EmuConfig.Gamefixes.GoemonTlbHack) GoemonPreloadTlb();
 	CBreakPoints::SetSkipFirst(BREAKPOINT_EE, 0);
@@ -694,6 +700,37 @@ class SaveStateEntry_Achievements final : public BaseSavestateEntry
 	bool IsRequired() const override { return false; }
 };
 
+class SavestateEntry_EEDataCache final : public BaseSavestateEntry
+{
+public:
+	~SavestateEntry_EEDataCache() override = default;
+
+	const char* GetFilename() const override { return "eeDataCache.bin"; }
+	bool FreezeIn(zip_file_t* zf) const override
+	{
+		if (!zf)
+		{
+			resetCache();
+			ResetAutoEECache();
+			return true;
+		}
+		const std::optional<std::vector<u8>> data = ReadBinaryFileInZip(zf);
+		if (!data.has_value())
+			return false;
+		return UnfreezeCacheState(data->data(), data->size());
+	}
+
+	bool FreezeOut(SaveStateBase& writer) const override
+	{
+		if (!CHECK_CACHE)
+			return true;
+		FreezeCacheState(writer);
+		return writer.IsOkay();
+	}
+
+	bool IsRequired() const override { return false; }
+};
+
 // (cpuRegs, iopRegs, VPU/GIF/DMAC structures should all remain as part of a larger unified
 //  block, since they're all PCSX2-dependent and having separate files in the archie for them
 //  would not be useful).
@@ -714,6 +751,7 @@ static const std::unique_ptr<BaseSavestateEntry> SavestateEntries[] = {
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_PAD),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_GS),
 	std::unique_ptr<BaseSavestateEntry>(new SaveStateEntry_Achievements),
+	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_EEDataCache),
 };
 
 std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error)

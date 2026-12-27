@@ -167,6 +167,8 @@ namespace
 	std::vector<std::unique_ptr<Group>> s_groups;
 	std::vector<u32> s_warm; // entries that ran JitHeat::ee.batch times, compiled with the next module, oldest first
 	bool s_flush_requested = false;
+	bool s_immediate_flush = false;
+	bool s_in_execute = false;
 	bool s_link = false; // block linking (tail calls): set by Execute() when the engine has them
 	bool s_failed = false;
 	uptr s_vmap_base = 0;
@@ -1703,6 +1705,37 @@ namespace
 				else
 					m_fpu_clean &= ~(1ull << r);
 			}
+		}
+
+		// Uncached-vs-stack coherence watch: when EE DCache is off, if a store targets uncached/UCAB RAM
+		// ([0x20000000..0x27FFFFFF] or [0x30000000..0x37FFFFFF]) within ±0x400 of $sp, route to the slow path
+		// so vtlb_memWrite() can enable EE DCache and flush compiled blocks before the next cached stack access.
+		void EmitUncachedStackWatch(u32 slow_depth, u32 extra_span = 0)
+		{
+			if (CHECK_CACHE)
+				return;
+			Function& f = m_fn;
+			f.local_get(m_a);
+			f.i32_const(static_cast<s32>(0xE8000000u));
+			f.i32_and();
+			f.i32_const(0x20000000);
+			f.i32_eq();
+			f.if_unlikely();
+			{
+				f.local_get(m_a);
+				f.i32_const(0x0FFFFFFF);
+				f.i32_and();
+				m_regs.Peek32(29);
+				f.i32_const(0x1FFFFFFF);
+				f.i32_and();
+				f.i32_sub();
+				f.i32_const(static_cast<s32>(0x400u + extra_span));
+				f.i32_add();
+				f.i32_const(static_cast<s32>(0x800u + extra_span));
+				f.i32_lt_u();
+				f.br_if(slow_depth + 1);
+			}
+			f.end();
 		}
 
 		// ---- helpers ------------------------------------------------------------------------------------------
@@ -4832,6 +4865,8 @@ namespace
 				}
 				else
 				{
+					if (rs != 29)
+						EmitUncachedStackWatch(0, 16);
 					f.local_get(m_v);
 					f.i32_wrap_i64();
 					LdV(Addr(&VU0.VF[rt]));
@@ -5109,6 +5144,8 @@ namespace
 					f.i64_lt_s();
 					f.br_if(0);
 					EEJIT_CHECK(SaveRegs() == pre_mem);
+					if (!is_load && rs != 29)
+						EmitUncachedStackWatch(0, static_cast<u32>(hi - lo));
 					f.local_get(m_v);
 					f.i32_wrap_i64();
 					f.local_set(m_hb);
@@ -5342,12 +5379,17 @@ namespace
 				const Decoded d = Decode(code);
 				if (RunFiller(d.kind))
 				{
-					if (FallbackWrites(code) & (1ull << rs))
+					const u64 fw = FallbackWrites(code);
+					if (fw & (1ull << rs))
+						break;
+					if (rs != 29 && (fw & (1ull << 29)))
 						break;
 					run.push_back({code, d, 0, 0});
 					continue;
 				}
 				if (!RunKind(d, code, &size, &mask, &quad) || Rs(code) != rs || quad != quad0)
+					break;
+				if (rs != 29 && WritesGpr(d.kind) && Rt(code) == 29)
 					break;
 				const s32 delta = Imm(code) - Imm(code0);
 				// The same alignment as the first access, so that testing its address tests them all.
@@ -5441,6 +5483,8 @@ namespace
 			f.i64_lt_s();
 			f.br_if(0);
 			EEJIT_CHECK(SaveRegs() == pre);
+			if (stores && rs != 29)
+				EmitUncachedStackWatch(0, static_cast<u32>(hi - lo));
 			f.local_get(m_v);
 			f.i32_wrap_i64();
 			f.local_set(m_hb); // the host address of a + lo
@@ -5576,6 +5620,21 @@ namespace
 			f.i64_lt_s();
 			f.br_if(0);
 			EEJIT_CHECK(SaveRegs() == pre);
+			const bool is_store = (d.kind >= Kind::SB && d.kind <= Kind::SQ) || d.kind == Kind::SWC1 ||
+								  d.kind == Kind::SDL || d.kind == Kind::SDR;
+			if (is_store && rs != 29)
+			{
+				u32 store_span = 0;
+				switch (d.kind)
+				{
+					case Kind::SH: store_span = 2; break;
+					case Kind::SW: case Kind::SWC1: store_span = 4; break;
+					case Kind::SD: case Kind::SDL: case Kind::SDR: store_span = 8; break;
+					case Kind::SQ: store_span = 16; break;
+					default: break;
+				}
+				EmitUncachedStackWatch(0, store_span);
+			}
 
 			auto host = [&] { f.local_get(m_v); f.i32_wrap_i64(); };
 			switch (d.kind)
@@ -7674,14 +7733,38 @@ void EEJit::RequestFlush()
 	s_flush_requested = true;
 }
 
+void EEJit::SetExecuting(bool executing)
+{
+	s_in_execute = executing;
+}
+
+bool EEJit::IsFlushPending()
+{
+	return s_immediate_flush;
+}
+
+void EEJit::OnAutoEECacheEnabled()
+{
+	s_flush_requested = true;
+	s_immediate_flush = true;
+	if (!s_in_execute)
+		return;
+	if (cpuRegs.branch != 0)
+		intJitForceBranchEndSlowPath();
+	else
+		Cpu->CancelInstruction();
+}
+
 void EEJit::Execute()
 {
 	if (s_failed)
 		return;
-	if (s_flush_requested || s_groups.size() > kMaxGroups || s_vmap_base != reinterpret_cast<uptr>(vtlbdata.vmap))
+	if (s_flush_requested || s_immediate_flush || s_groups.size() > kMaxGroups ||
+		s_vmap_base != reinterpret_cast<uptr>(vtlbdata.vmap))
 	{
-		FlushAll(!s_flush_requested && s_vmap_base == reinterpret_cast<uptr>(vtlbdata.vmap));
+		FlushAll(!s_flush_requested && !s_immediate_flush && s_vmap_base == reinterpret_cast<uptr>(vtlbdata.vmap));
 		s_flush_requested = false;
+		s_immediate_flush = false;
 		s_vmap_base = reinterpret_cast<uptr>(vtlbdata.vmap);
 	}
 
@@ -7704,6 +7787,13 @@ void EEJit::Execute()
 	bool entry = true;
 	for (;;)
 	{
+		if (s_immediate_flush) [[unlikely]]
+		{
+			FlushAll(false);
+			s_flush_requested = false;
+			s_immediate_flush = false;
+			intJitRestoreBiosHooks();
+		}
 		if (g_FrameCount != s_ahead_frame) [[unlikely]]
 			CodeListVsync();
 		if (s_job_busy) [[unlikely]]

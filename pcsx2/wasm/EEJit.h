@@ -44,6 +44,13 @@ namespace EEJit
 
 	// Drops every compiled block (on the next Execute(), on the EE thread). Called on VM reset.
 	void RequestFlush();
+	// Tracks whether EEJit::Execute() is currently active inside intExecute() (intJmpBuf is live).
+	void SetExecuting(bool executing);
+	// True when a flush has been requested and not yet performed.
+	bool IsFlushPending();
+	// Called when EE Data Cache is dynamically auto-enabled on an uncached-vs-stack hazard so compiled
+	// blocks with direct-RAM stores are flushed before the very next guest instruction executes.
+	void OnAutoEECacheEnabled();
 
 	// Code lists (EEJit.cpp, "Code lists"): the JIT logs each block it compiles (its PC and a hash of its first
 	// words); a list from an earlier run of the same game, handed back, makes those blocks compile the first time
@@ -95,3 +102,5 @@ void intJitExecOne();
 void intJitBranchEnd(u32 target);
 void intJitBranchTest();
 void intJitStraightLineTest();
+void intJitForceBranchEndSlowPath();
+void intJitRestoreBiosHooks();

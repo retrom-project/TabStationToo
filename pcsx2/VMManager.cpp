@@ -5,6 +5,7 @@
 #include "BuildVersion.h"
 #include "CDVD/CDVD.h"
 #include "CDVD/IsoReader.h"
+#include "Cache.h"
 #include "Counters.h"
 #include "DEV9/DEV9.h"
 #include "DebugTools/DebugInterface.h"
@@ -1740,6 +1741,8 @@ void VMManager::Shutdown(bool save_resume_state)
 
 	Patch::UnloadPatches();
 	R3000A::ioman::reset();
+	resetCache();
+	ResetAutoEECache();
 	vtlb_Shutdown();
 	USBclose();
 	SPU2::Close();

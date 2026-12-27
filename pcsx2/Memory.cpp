@@ -38,9 +38,7 @@ BIOS
 #include "common/AlignedMalloc.h"
 #include "common/Error.h"
 
-#ifdef ENABLECACHE
 #include "Cache.h"
-#endif
 
 namespace Ps2MemSize
 {
@@ -1043,9 +1041,8 @@ void memReset()
 
 	pxAssume( eeMem );
 
-#ifdef ENABLECACHE
-	memset(pCache,0,sizeof(_cacheS)*64);
-#endif
+	resetCache();
+	ResetAutoEECache();
 
 	vtlb_Init();
 

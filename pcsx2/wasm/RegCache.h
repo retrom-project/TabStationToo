@@ -67,6 +67,21 @@ namespace WasmJit
 			}
 			m_f.local_get(Local(r));
 		}
+		// Pushes the low 32 bits of register r without modifying cached state (safe inside conditional paths).
+		void Peek32(u32 r) const
+		{
+			if (m_s.loaded & Bit(r))
+			{
+				m_f.local_get(m_local[r]);
+				if (m_type == ValType::I64)
+					m_f.i32_wrap_i64();
+			}
+			else
+			{
+				m_f.i32_const(0);
+				m_f.i32_load(m_addr(r));
+			}
+		}
 		// Loads r into its local if it is not there (before control flow whose paths must agree).
 		void Ensure(u32 r)
 		{

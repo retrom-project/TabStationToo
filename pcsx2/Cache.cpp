@@ -3,7 +3,12 @@
 
 #include "Common.h"
 #include "Cache.h"
+#include "Memory.h"
+#include "SaveState.h"
 #include "vtlb.h"
+
+#include <atomic>
+#include <cstring>
 
 #ifdef ARCH_WASM
 #include "wasm/CodeWrites.h"
@@ -180,7 +185,183 @@ namespace
 	};
 
 	static Cache cache = {};
+	static std::atomic<bool> s_auto_ee_cache{false};
+
+	constexpr u32 kCacheStateMagic = 0x45454348u; // "EECH"
+	constexpr u32 kCacheStateVersion = 1u;
+
+	enum CacheRegion : u8
+	{
+		CacheRegion_None = 0,
+		CacheRegion_Main = 1,
+		CacheRegion_Rom = 2,
+		CacheRegion_Rom1 = 3,
+		CacheRegion_Rom2 = 4,
+		CacheRegion_Scratch = 5,
+	};
+
+	struct SerializedCacheHeader
+	{
+		u32 magic;
+		u32 version;
+		u8 auto_enabled;
+		u8 reserved[3];
+	};
+	static_assert(sizeof(SerializedCacheHeader) == 12);
+
+	struct SerializedCacheLine
+	{
+		u32 flags;
+		u8 region;
+		u8 reserved[3];
+		u32 offset;
+		u8 data[64];
+	};
+	static_assert(sizeof(SerializedCacheLine) == 76);
+
+	bool EncodeCacheHostAddr(uptr host_addr, u8* out_region, u32* out_offset)
+	{
+		if (!eeMem)
+			return false;
+		const auto try_region = [&](const void* base, u32 size, CacheRegion id) -> bool {
+			const uptr start = reinterpret_cast<uptr>(base);
+			if (host_addr >= start && host_addr < start + size && ((host_addr - start) & 0xFFFu) == 0)
+			{
+				*out_region = id;
+				*out_offset = static_cast<u32>(host_addr - start);
+				return true;
+			}
+			return false;
+		};
+		return try_region(eeMem->Main, Ps2MemSize::ExposedRam, CacheRegion_Main) ||
+			   try_region(eeMem->ROM, Ps2MemSize::Rom, CacheRegion_Rom) ||
+			   try_region(eeMem->ROM1, Ps2MemSize::Rom1, CacheRegion_Rom1) ||
+			   try_region(eeMem->ROM2, Ps2MemSize::Rom2, CacheRegion_Rom2) ||
+			   try_region(eeMem->Scratch, Ps2MemSize::Scratch, CacheRegion_Scratch);
+	}
+
+	bool DecodeCacheHostAddr(u8 region, u32 offset, uptr* out_host_addr)
+	{
+		if (region == CacheRegion_None)
+		{
+			*out_host_addr = 0;
+			return offset == 0;
+		}
+		if (!eeMem || (offset & 0xFFFu) != 0)
+			return false;
+		switch (region)
+		{
+			case CacheRegion_Main:
+				if (offset >= Ps2MemSize::ExposedRam)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->Main) + offset;
+				return true;
+			case CacheRegion_Rom:
+				if (offset >= Ps2MemSize::Rom)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->ROM) + offset;
+				return true;
+			case CacheRegion_Rom1:
+				if (offset >= Ps2MemSize::Rom1)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->ROM1) + offset;
+				return true;
+			case CacheRegion_Rom2:
+				if (offset >= Ps2MemSize::Rom2)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->ROM2) + offset;
+				return true;
+			case CacheRegion_Scratch:
+				if (offset >= Ps2MemSize::Scratch)
+					return false;
+				*out_host_addr = reinterpret_cast<uptr>(eeMem->Scratch) + offset;
+				return true;
+			default:
+				return false;
+		}
+	}
 } // namespace
+
+bool IsAutoEECacheEnabled()
+{
+	return s_auto_ee_cache.load(std::memory_order_relaxed);
+}
+
+void SetAutoEECache(bool enabled)
+{
+	s_auto_ee_cache.store(enabled, std::memory_order_release);
+}
+
+void ResetAutoEECache()
+{
+	s_auto_ee_cache.store(false, std::memory_order_release);
+}
+
+void FreezeCacheState(SaveStateBase& writer)
+{
+	SerializedCacheHeader hdr = {};
+	hdr.magic = kCacheStateMagic;
+	hdr.version = kCacheStateVersion;
+	hdr.auto_enabled = IsAutoEECacheEnabled() ? 1u : 0u;
+	writer.FreezeMem(&hdr, sizeof(hdr));
+
+	for (int s = 0; s < 64; ++s)
+	{
+		for (int w = 0; w < 2; ++w)
+		{
+			const CacheTag& tag = cache.sets[s].tags[w];
+			SerializedCacheLine entry = {};
+			entry.flags = static_cast<u32>(tag.rawValue & CacheTag::ALL_BITS);
+			if (tag.isValid() && tag.isValidPFN())
+			{
+				if (!EncodeCacheHostAddr(tag.addr(), &entry.region, &entry.offset))
+				{
+					entry.region = CacheRegion_None;
+					entry.offset = 0;
+					entry.flags &= ~static_cast<u32>(CacheTag::VALID_FLAG | CacheTag::DIRTY_FLAG);
+				}
+			}
+			std::memcpy(entry.data, cache.sets[s].data[w].bytes, sizeof(entry.data));
+			writer.FreezeMem(&entry, sizeof(entry));
+		}
+	}
+}
+
+bool UnfreezeCacheState(const u8* data, size_t size)
+{
+	constexpr size_t kExpectedSize = sizeof(SerializedCacheHeader) + 64u * 2u * sizeof(SerializedCacheLine);
+	if (!data || size != kExpectedSize)
+		return false;
+
+	SerializedCacheHeader hdr = {};
+	std::memcpy(&hdr, data, sizeof(hdr));
+	if (hdr.magic != kCacheStateMagic || hdr.version != kCacheStateVersion)
+		return false;
+
+	Cache restored = {};
+	const u8* cursor = data + sizeof(hdr);
+	for (int s = 0; s < 64; ++s)
+	{
+		for (int w = 0; w < 2; ++w)
+		{
+			SerializedCacheLine entry = {};
+			std::memcpy(&entry, cursor, sizeof(entry));
+			cursor += sizeof(entry);
+
+			uptr host_addr = 0;
+			if (!DecodeCacheHostAddr(entry.region, entry.offset, &host_addr))
+				return false;
+
+			restored.sets[s].tags[w].rawValue =
+				(host_addr & ~static_cast<uptr>(CacheTag::ALL_BITS)) | (entry.flags & CacheTag::ALL_BITS);
+			std::memcpy(restored.sets[s].data[w].bytes, entry.data, sizeof(entry.data));
+		}
+	}
+
+	cache = restored;
+	SetAutoEECache(hdr.auto_enabled != 0 || !EmuConfig.Cpu.Recompiler.EnableEECache);
+	return true;
+}
 
 void resetCache()
 {

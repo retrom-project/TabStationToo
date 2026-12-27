@@ -6,6 +6,7 @@
 #include "pcsx2/Memory.h"
 #include "pcsx2/R5900.h"
 #include "pcsx2/R5900OpcodeTables.h"
+#include "pcsx2/SaveState.h"
 #include "pcsx2/vtlb.h"
 
 #include <gtest/gtest.h>
@@ -134,6 +135,7 @@ namespace
 			EmuConfig.Speedhacks.EECycleRate = 0;
 
 			resetCache();
+			ResetAutoEECache();
 			vtlb_Init();
 			vtlb_MapBlock(eeMem->Main, 0x00000000, Ps2MemSize::ExposedRam);
 			vtlb_VMap(0x00000000, 0x00000000, Ps2MemSize::ExposedRam);
@@ -392,4 +394,164 @@ TEST_F(EECompatTest, UnalignedVtlbHandlerByteSplitsSafely)
 	EXPECT_EQ(g_test_handler.misaligned_wide_calls, 0u);
 	EXPECT_GT(g_test_handler.read8_calls, 0u);
 	EXPECT_GT(g_test_handler.write8_calls, 0u);
+}
+
+TEST_F(EECompatTest, CheckCacheSimdFourLanesPfn0AndPfn1)
+{
+	// Populate 5 entries so entries 0..3 execute in the 4-wide SIMD loop and entry 4 in the scalar tail.
+	std::memset(&cachedTlbs, 0, sizeof(cachedTlbs));
+
+	// Lane 0: PFN0 > PFN1 (catches the upstream cmp0 typo using pfn1_vec + mask_vec instead of pfn0_vec + mask_vec).
+	cachedTlbs.PFN0s[0] = 0x00400000u;
+	cachedTlbs.PFN1s[0] = 0x00300000u;
+	cachedTlbs.PageMasks[0] = 0x0000FFFFu;
+	cachedTlbs.CacheEnabled0[0] = ~0;
+	cachedTlbs.CacheEnabled1[0] = 0;
+
+	// Lane 1: PFN1 cached only (catches GSVector4i::load(addr) leaving lanes 1..3 as 0).
+	cachedTlbs.PFN0s[1] = 0x00500000u;
+	cachedTlbs.PFN1s[1] = 0x00600000u;
+	cachedTlbs.PageMasks[1] = 0x0000FFFFu;
+	cachedTlbs.CacheEnabled0[1] = 0;
+	cachedTlbs.CacheEnabled1[1] = ~0;
+
+	// Lane 2: PFN0 == 0x00000000 (with old load(addr) leaving lane 2 = 0, uncached 0x20xxxxxx falsely matched!).
+	cachedTlbs.PFN0s[2] = 0x00000000u;
+	cachedTlbs.PFN1s[2] = 0x00700000u;
+	cachedTlbs.PageMasks[2] = 0x0000FFFFu;
+	cachedTlbs.CacheEnabled0[2] = ~0;
+	cachedTlbs.CacheEnabled1[2] = 0;
+
+	// Lane 3: PFN0 cached in lane 3.
+	cachedTlbs.PFN0s[3] = 0x00800000u;
+	cachedTlbs.PFN1s[3] = 0x00900000u;
+	cachedTlbs.PageMasks[3] = 0x0000FFFFu;
+	cachedTlbs.CacheEnabled0[3] = ~0;
+	cachedTlbs.CacheEnabled1[3] = ~0;
+
+	// Lane 4 (scalar tail):
+	cachedTlbs.PFN0s[4] = 0x00A00000u;
+	cachedTlbs.PFN1s[4] = 0x00B00000u;
+	cachedTlbs.PageMasks[4] = 0x0000FFFFu;
+	cachedTlbs.CacheEnabled0[4] = ~0;
+	cachedTlbs.CacheEnabled1[4] = 0;
+	cachedTlbs.count = 5;
+
+	EXPECT_TRUE(vtlb_CheckCache(0x00401234u));  // lane 0 PFN0 (would fail with pfn1_vec typo!)
+	EXPECT_FALSE(vtlb_CheckCache(0x00301234u)); // lane 0 PFN1 disabled
+	EXPECT_TRUE(vtlb_CheckCache(0x00601234u));  // lane 1 PFN1
+	EXPECT_FALSE(vtlb_CheckCache(0x00501234u)); // lane 1 PFN0 disabled
+	EXPECT_TRUE(vtlb_CheckCache(0x00001234u));  // lane 2 PFN0
+	EXPECT_FALSE(vtlb_CheckCache(0x20123456u)); // uncached mirror MUST be false (would fail with load(addr)!)
+	EXPECT_FALSE(vtlb_CheckCache(0x30123456u)); // UCAB mirror MUST be false
+	EXPECT_FALSE(vtlb_CheckCache(0x80001234u)); // high-bit kseg0 MUST be false
+	EXPECT_TRUE(vtlb_CheckCache(0x00801234u));  // lane 3 PFN0
+	EXPECT_TRUE(vtlb_CheckCache(0x00901234u));  // lane 3 PFN1
+	EXPECT_TRUE(vtlb_CheckCache(0x00A01234u));  // lane 4 scalar tail
+	EXPECT_FALSE(vtlb_CheckCache(0x00B01234u)); // lane 4 PFN1 disabled
+}
+
+TEST_F(EECompatTest, AutoEECacheDoesNotTriggerOnNormalOrHeapWrites)
+{
+	EnableCachedMainRamTlb();
+	cpuRegs.GPR.n.sp.UL[0] = 0x01FFF000u;
+
+	// Normal cached stack write.
+	vtlb_memWrite<mem32_t>(0x01FFEF80u, 0x12345678u);
+	EXPECT_FALSE(IsAutoEECacheEnabled());
+
+	// Uncached & UCAB heap DMA writes far from $sp.
+	vtlb_memWrite<mem32_t>(0x20400000u, 0xAABBCCDDu);
+	vtlb_memWrite<mem32_t>(0x30500000u, 0xEEFF0011u);
+	EXPECT_FALSE(IsAutoEECacheEnabled());
+
+	// Uncached write near $sp while CP0 DCache is disabled (DCE == 0).
+	cpuRegs.CP0.n.Config = 0x440u;
+	vtlb_memWrite<mem32_t>(0x21FFEFC0u, 0x11111111u);
+	EXPECT_FALSE(IsAutoEECacheEnabled());
+	cpuRegs.CP0.n.Config = 0x10440u;
+
+	// Uncached write near an uncached $sp (no cached-vs-uncached hazard).
+	cpuRegs.GPR.n.sp.UL[0] = 0x21FFF000u;
+	vtlb_memWrite<mem32_t>(0x21FFEFC0u, 0x22222222u);
+	EXPECT_FALSE(IsAutoEECacheEnabled());
+}
+
+TEST_F(EECompatTest, AutoEECacheTriggersOnUncachedStackHazardAndResetsCleanly)
+{
+	EnableCachedMainRamTlb();
+	cpuRegs.GPR.n.sp.UL[0] = 0x01FFF000u;
+	ASSERT_FALSE(IsAutoEECacheEnabled());
+
+	// Step 1: Uncached store to sp - 0x40 (Idea Factory sceSifCallRpc hazard pattern).
+	vtlb_memWrite<mem32_t>(0x21FFEFC0u, 0x11223344u);
+	vtlb_memWrite<mem32_t>(0x21FFEFC4u, 0x55667788u);
+	EXPECT_TRUE(IsAutoEECacheEnabled());
+
+	// Step 2: Subsequent cached stack prologue writes to sp - 0x40 must stay in DCache and NOT clobber eeMem->Main.
+	vtlb_memWrite<mem32_t>(0x01FFEFC0u, 0xAAAAAAAAu);
+	vtlb_memWrite<mem32_t>(0x01FFEFC4u, 0xBBBBBBBBu);
+
+	EXPECT_EQ(vtlb_memRead<mem32_t>(0x01FFEFC0u), 0xAAAAAAAAu);
+	EXPECT_EQ(vtlb_memRead<mem32_t>(0x01FFEFC4u), 0xBBBBBBBBu);
+	EXPECT_EQ(vtlb_memRead<mem32_t>(0x21FFEFC0u), 0x11223344u);
+	EXPECT_EQ(vtlb_memRead<mem32_t>(0x21FFEFC4u), 0x55667788u);
+
+	u32 backing0 = 0, backing1 = 0;
+	std::memcpy(&backing0, &eeMem->Main[0x01FFEFC0u], 4);
+	std::memcpy(&backing1, &eeMem->Main[0x01FFEFC4u], 4);
+	EXPECT_EQ(backing0, 0x11223344u);
+	EXPECT_EQ(backing1, 0x55667788u);
+
+	// Step 3: Reset cleans up auto-DCache state so it never leaks across games.
+	ResetAutoEECache();
+	resetCache();
+	EXPECT_FALSE(IsAutoEECacheEnabled());
+
+	// Step 4: UCAB (0x30000000) store targeting active cached stack also triggers auto-DCache.
+	vtlb_memWrite<mem32_t>(0x31FFEFC0u, 0x99887766u);
+	EXPECT_TRUE(IsAutoEECacheEnabled());
+
+	// Reset again via ResetAutoEECache().
+	ResetAutoEECache();
+	resetCache();
+	EXPECT_FALSE(IsAutoEECacheEnabled());
+}
+
+TEST_F(EECompatTest, AutoEECacheSavestateRoundTripPreservesDirtyCacheAndFlag)
+{
+	EnableCachedMainRamTlb();
+	cpuRegs.GPR.n.sp.UL[0] = 0x01FFF000u;
+
+	// Trigger auto-DCache and create a dirty cache line that diverges from backing RAM.
+	vtlb_memWrite<mem32_t>(0x21FFEFC0u, 0x11223344u);
+	ASSERT_TRUE(IsAutoEECacheEnabled());
+	vtlb_memWrite<mem32_t>(0x01FFEFC0u, 0xCAFE1234u);
+	ASSERT_EQ(vtlb_memRead<mem32_t>(0x01FFEFC0u), 0xCAFE1234u);
+	ASSERT_EQ(vtlb_memRead<mem32_t>(0x21FFEFC0u), 0x11223344u);
+
+	// Serialize cache state.
+	SaveStateBase::VmStateBuffer buf;
+	memSavingState writer(buf);
+	FreezeCacheState(writer);
+	ASSERT_TRUE(writer.IsOkay());
+	ASSERT_GT(buf.size(), 0u);
+
+	// Simulate fresh process state: empty cache and auto-DCache disabled.
+	resetCache();
+	ResetAutoEECache();
+	ASSERT_FALSE(IsAutoEECacheEnabled());
+	ASSERT_EQ(vtlb_memRead<mem32_t>(0x01FFEFC0u), 0x11223344u);
+
+	// Restore cache state and verify both dirty cache contents and auto-DCache flag return intact.
+	ASSERT_TRUE(UnfreezeCacheState(buf.data(), buf.size()));
+	EXPECT_TRUE(IsAutoEECacheEnabled());
+	EXPECT_EQ(vtlb_memRead<mem32_t>(0x01FFEFC0u), 0xCAFE1234u);
+	EXPECT_EQ(vtlb_memRead<mem32_t>(0x21FFEFC0u), 0x11223344u);
+
+	// Writeback must flush restored dirty line to current eeMem->Main backing store cleanly.
+	writebackCache();
+	u32 backing = 0;
+	std::memcpy(&backing, &eeMem->Main[0x01FFEFC0u], 4);
+	EXPECT_EQ(backing, 0xCAFE1234u);
 }

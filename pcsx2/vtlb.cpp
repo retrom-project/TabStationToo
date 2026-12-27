@@ -31,6 +31,7 @@
 
 #ifdef ARCH_WASM
 #include "wasm/CodeWrites.h"
+#include "wasm/EEJit.h"
 #endif
 
 #include "GS/GSVector.h"
@@ -133,7 +134,9 @@ __inline int CheckCache(u32 addr)
 
 	const int stride = 4;
 
-	const GSVector4i addr_vec = GSVector4i::load(addr);
+	// Broadcast addr to all 4 lanes and bias by 0x80000000 for unsigned 32-bit comparisons.
+	const GSVector4i sign_flip = GSVector4i::cxpr(static_cast<int>(0x80000000u));
+	const GSVector4i addr_vec = GSVector4i(static_cast<int>(addr)) ^ sign_flip;
 
 	for (; i + stride <= size; i += stride)
 	{
@@ -144,8 +147,8 @@ __inline int CheckCache(u32 addr)
 		const GSVector4i cached1_enable_vec = GSVector4i::load<true>(&cachedTlbs.CacheEnabled1[i]);
 		const GSVector4i cached0_enable_vec = GSVector4i::load<true>(&cachedTlbs.CacheEnabled0[i]);
 
-		const GSVector4i cmp1 = addr_vec.ge32(pfn1_vec) & addr_vec.le32(pfn1_vec + mask_vec);
-		const GSVector4i cmp0 = addr_vec.ge32(pfn0_vec) & addr_vec.le32(pfn1_vec + mask_vec);
+		const GSVector4i cmp1 = addr_vec.ge32(pfn1_vec ^ sign_flip) & addr_vec.le32((pfn1_vec + mask_vec) ^ sign_flip);
+		const GSVector4i cmp0 = addr_vec.ge32(pfn0_vec ^ sign_flip) & addr_vec.le32((pfn0_vec + mask_vec) ^ sign_flip);
 
 		const GSVector4i lanes_enabled = (cmp1 & cached1_enable_vec) | (cmp0 & cached0_enable_vec);
 
@@ -164,6 +167,63 @@ __inline int CheckCache(u32 addr)
 	}
 
 	return false;
+}
+
+int vtlb_CheckCache(u32 addr)
+{
+	return CheckCache(addr);
+}
+
+mem32_t vtlb_memFetch32(u32 addr)
+{
+	if ((addr & VTLB_PAGE_MASK) + sizeof(mem32_t) > VTLB_PAGE_SIZE) [[unlikely]]
+		return vtlb_memRead<mem32_t>(addr);
+
+	const auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
+	if (!vmv.isHandler(addr)) [[likely]]
+	{
+		mem32_t value;
+		std::memcpy(&value, reinterpret_cast<const void*>(vmv.assumePtr(addr)), sizeof(value));
+		return value;
+	}
+
+	return vtlb_memRead<mem32_t>(addr);
+}
+
+static __fi bool CheckUncachedStackHazard(u32 addr)
+{
+	// Detect uncached (0x20000000..) or UCAB (0x30000000..) RAM stores targeting near the active cached EE stack.
+	const u32 seg = addr & 0xF0000000u;
+	if (seg != 0x20000000u && seg != 0x30000000u)
+		return false;
+
+	const u32 pa = addr & 0x0FFFFFFFu;
+	if (pa >= Ps2MemSize::ExposedRam)
+		return false;
+
+	// Hardware DCache must be enabled in CP0 Config (bit 16 = DCE).
+	if (((cpuRegs.CP0.n.Config >> 16) & 0x1u) == 0)
+		return false;
+
+	const u32 sp = cpuRegs.GPR.n.sp.UL[0];
+	const u32 sp_pa = sp & 0x1FFFFFFFu;
+	if (static_cast<u32>(pa - sp_pa + 0x400u) >= 0x800u)
+		return false;
+
+	return CheckCache(sp) && !CheckCache(addr);
+}
+
+static __noinline void EnableAutoEECacheFromHazard(u32 addr, bool allow_jit_exit)
+{
+	SetAutoEECache(true);
+	resetCache();
+	Console.WriteLn("EE: Auto-enabled Data Cache on uncached-vs-stack coherence hazard "
+					"(addr=0x%08x, sp=0x%08x, pc=0x%08x)",
+					addr, cpuRegs.GPR.n.sp.UL[0], cpuRegs.pc);
+#ifdef ARCH_WASM
+	if (allow_jit_exit)
+		EEJit::OnAutoEECacheEnabled();
+#endif
 }
 // --------------------------------------------------------------------------------------
 // Interpreter Implementations of VTLB Memory Operations.
@@ -286,7 +346,7 @@ RETURNS_R128 vtlb_memRead128(u32 mem)
 }
 
 template <typename DataType>
-void vtlb_memWrite(u32 addr, DataType data)
+static __fi void vtlb_memWriteImpl(u32 addr, DataType data, bool allow_jit_exit)
 {
 	static const uint DataSize = sizeof(DataType) * 8;
 
@@ -294,10 +354,18 @@ void vtlb_memWrite(u32 addr, DataType data)
 	{
 		if ((addr & VTLB_PAGE_MASK) + sizeof(DataType) > VTLB_PAGE_SIZE) [[unlikely]]
 		{
+			const bool had_cache = CHECK_CACHE;
 			u8 bytes[sizeof(DataType)];
 			std::memcpy(bytes, &data, sizeof(DataType));
 			for (size_t i = 0; i < sizeof(DataType); ++i)
-				vtlb_memWrite<mem8_t>(addr + static_cast<u32>(i), bytes[i]);
+				vtlb_memWriteImpl<mem8_t>(addr + static_cast<u32>(i), bytes[i], false);
+#ifdef ARCH_WASM
+			if (allow_jit_exit && !had_cache && CHECK_CACHE)
+				EEJit::OnAutoEECacheEnabled();
+#else
+			(void)had_cache;
+			(void)allow_jit_exit;
+#endif
 			return;
 		}
 	}
@@ -333,6 +401,8 @@ void vtlb_memWrite(u32 addr, DataType data)
 #ifdef ARCH_WASM
 		CodeWrites::NoteSmall(ptr, sizeof(DataType));
 #endif
+		if (!CHECK_EEREC && !CHECK_CACHE && CheckUncachedStackHazard(addr)) [[unlikely]]
+			EnableAutoEECacheFromHazard(addr, allow_jit_exit);
 	}
 	else
 	{
@@ -359,6 +429,12 @@ void vtlb_memWrite(u32 addr, DataType data)
 	}
 }
 
+template <typename DataType>
+void vtlb_memWrite(u32 addr, DataType data)
+{
+	vtlb_memWriteImpl<DataType>(addr, data, true);
+}
+
 void TAKES_R128 vtlb_memWrite128(u32 mem, r128 value)
 {
 	auto vmv = vtlbdata.vmap[mem >> VTLB_PAGE_BITS];
@@ -379,6 +455,8 @@ void TAKES_R128 vtlb_memWrite128(u32 mem, r128 value)
 #ifdef ARCH_WASM
 		CodeWrites::NoteSmall(reinterpret_cast<void*>(vmv.assumePtr(mem)), 16);
 #endif
+		if (!CHECK_EEREC && !CHECK_CACHE && CheckUncachedStackHazard(mem)) [[unlikely]]
+			EnableAutoEECacheFromHazard(mem, true);
 	}
 	else
 	{
