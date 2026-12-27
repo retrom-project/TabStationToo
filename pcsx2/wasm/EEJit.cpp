@@ -1710,7 +1710,7 @@ namespace
 		// Uncached-vs-stack coherence watch: when EE DCache is off, if a store targets uncached/UCAB RAM
 		// ([0x20000000..0x27FFFFFF] or [0x30000000..0x37FFFFFF]) within ±0x400 of $sp, route to the slow path
 		// so vtlb_memWrite() can enable EE DCache and flush compiled blocks before the next cached stack access.
-		void EmitUncachedStackWatch(u32 slow_depth, u32 extra_span = 0)
+		void EmitUncachedStackWatch(u32 slow_depth, u32 extra_span = 0, u32 addr_mask = ~0u)
 		{
 			if (CHECK_CACHE)
 				return;
@@ -1723,7 +1723,7 @@ namespace
 			f.if_unlikely();
 			{
 				f.local_get(m_a);
-				f.i32_const(0x0FFFFFFF);
+				f.i32_const(static_cast<s32>(0x0FFFFFFFu & addr_mask));
 				f.i32_and();
 				m_regs.Peek32(29);
 				f.i32_const(0x1FFFFFFF);
@@ -5633,7 +5633,7 @@ namespace
 					case Kind::SQ: store_span = 16; break;
 					default: break;
 				}
-				EmitUncachedStackWatch(0, store_span);
+				EmitUncachedStackWatch(0, store_span, unaligned ? ~7u : ~0u);
 			}
 
 			auto host = [&] { f.local_get(m_v); f.i32_wrap_i64(); };
@@ -7118,6 +7118,9 @@ namespace
 			f.end();
 		};
 		f.i32_const(0);
+		f.i32_load8_u(Addr(&s_flush_requested));
+		ret0_if();
+		f.i32_const(0);
 		f.i32_load(Addr(intJitBlockCycles()));
 		f.i32_const(1 << 20);
 		f.i32_ge_u();
@@ -7731,6 +7734,8 @@ namespace
 void EEJit::RequestFlush()
 {
 	s_flush_requested = true;
+	if (s_in_execute && eeEventTestIsActive)
+		Cpu->ExitExecution();
 }
 
 void EEJit::SetExecuting(bool executing)
@@ -7738,9 +7743,14 @@ void EEJit::SetExecuting(bool executing)
 	s_in_execute = executing;
 }
 
+bool EEJit::IsInExecute()
+{
+	return s_in_execute;
+}
+
 bool EEJit::IsFlushPending()
 {
-	return s_immediate_flush;
+	return s_flush_requested || s_immediate_flush;
 }
 
 void EEJit::OnAutoEECacheEnabled()
@@ -7787,7 +7797,7 @@ void EEJit::Execute()
 	bool entry = true;
 	for (;;)
 	{
-		if (s_immediate_flush) [[unlikely]]
+		if (s_flush_requested || s_immediate_flush) [[unlikely]]
 		{
 			FlushAll(false);
 			s_flush_requested = false;
@@ -8034,7 +8044,8 @@ void EEJit::NewCodeLogSession()
 
 void EEJit::CompileAhead(u64 deadline)
 {
-	if (!g_ahead || !s_running || s_failed || s_ahead_off || s_list.empty() || !g_mode)
+	if (!g_ahead || !s_running || s_failed || s_ahead_off || s_list.empty() || !g_mode ||
+		s_flush_requested || s_immediate_flush)
 		return;
 	if (g_background && !g_stats)
 	{

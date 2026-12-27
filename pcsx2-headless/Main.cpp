@@ -81,6 +81,7 @@ static bool s_memory_cards = false;
 static bool s_unlimited = false;
 static std::vector<s64> s_disc_check_lsns;
 static std::string s_load_state_path;
+static u64 s_load_state_frame = 0; // 0 = load at boot; >0 = load at this vsync while running
 static std::string s_save_state_path;
 static std::string s_code_list_path, s_code_log_path; // -eejit-list, -eejit-list-out
 static bool s_disc_check = false;
@@ -344,6 +345,8 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 			s_wav_period = StringUtil::FromChars<u32>(argv[++i]).value_or(0);
 		else if (arg == "-loadstate" && has_value)
 			s_load_state_path = argv[++i];
+		else if (arg == "-loadstate-frame" && has_value)
+			s_load_state_frame = StringUtil::FromChars<u64>(argv[++i]).value_or(0);
 		else if (arg == "-savestate" && has_value)
 			s_save_state_path = argv[++i];
 		else if (arg == "-input" && has_value)
@@ -481,7 +484,7 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 								 "         [-renderer sw|null] [-screenshot file.png [-screenshot-frame N]]\n"
 								 "         [-screenshot-dir DIR (-screenshot-every N | -screenshot-frames N,N,...)]\n"
 								 "         [-fastboot | -slowboot] [-memcards] [-input SCRIPT | -input @FILE]\n"
-								 "         [-loadstate FILE] [-savestate FILE] [-unlimited]\n"
+								 "         [-loadstate FILE [-loadstate-frame N]] [-savestate FILE] [-unlimited]\n"
 								 "         [-wav FILE.wav [-wav-realtime [-wav-period FRAMES]]]\n"
 								 "         [-set Section/Key=Value]... [-disc-check [LSN,LSN,...]] [disc image]\n"
 								 "         [-eejit 0|1] [-eejit-link 0|1] [-iopjit 0|1] [-eejit-stats] [-eejit-trace SHIFT[,FROM,TO]] [-eejit-mask BITS]\n"
@@ -861,7 +864,7 @@ static void CPUThreadMain(std::atomic<int>* ret)
 		// The real path: PCSX2 lets the ELF open itself through host: only when its path matches the
 		// host: root it derives with Path::RealPath() (on macOS /tmp is a link to /private/tmp).
 		params.elf_override = s_elf_path.empty() ? std::string() : Path::RealPath(s_elf_path);
-		params.save_state = s_load_state_path;
+		params.save_state = (s_load_state_frame == 0) ? s_load_state_path : std::string();
 		params.start_unlimited = s_unlimited;
 		EEJit::NewCodeLogSession();
 		if (!s_code_list_path.empty() && !EEJit::LoadCodeList(s_code_list_path.c_str()))
@@ -1141,6 +1144,20 @@ void Host::PumpMessagesOnCPUThread()
 		const InputEvent& ev = s_input_events[s_next_input_event];
 		INFO_LOG("Headless: vsync {}: {} {}", s_frames, ev.pressed ? "press" : "release", s_key_names[ev.key_code - 1]);
 		InputManager::InvokeEvents(InputManager::MakeHostKeyboardKey(ev.key_code), ev.pressed ? 1.0f : 0.0f);
+	}
+	if (s_load_state_frame != 0 && s_frames == s_load_state_frame && !s_load_state_path.empty())
+	{
+		Error error;
+		if (VMManager::LoadState(s_load_state_path.c_str(), &error))
+		{
+			INFO_LOG("Headless: loaded state '{}' at vsync {}", s_load_state_path, s_frames);
+		}
+		else
+		{
+			Console.ErrorFmt("Headless: failed to load state '{}' at vsync {}: {}", s_load_state_path, s_frames,
+				error.GetDescription());
+			VMManager::SetState(VMState::Stopping);
+		}
 	}
 	if (s_max_frames != 0 && s_frames >= s_max_frames && VMManager::GetState() == VMState::Running)
 		VMManager::SetState(VMState::Stopping);

@@ -77,7 +77,8 @@ static void PostLoadPrep()
 #endif
 	// Preserve restored cachedTlbs across UnmapTLB/MapTLB since UnmapTLB removes matching entries
 	// while MapTLB does not re-add them (only WriteTLB does).
-	const cachedTlbs_t saved_cached_tlbs = cachedTlbs;
+	cachedTlbs_t saved_cached_tlbs = cachedTlbs;
+	saved_cached_tlbs.count = std::min<u32>(saved_cached_tlbs.count, static_cast<u32>(saved_cached_tlbs.PFN0s.size()));
 //	WriteCP0Status(cpuRegs.CP0.n.Status.val);
 	for (int i = 0; i < 48; i++)
 	{
@@ -201,6 +202,8 @@ bool SaveStateBase::FreezeInternals(Error* error)
 	Freeze(fpuRegs);
 	Freeze(tlb);			// tlbs
 	Freeze(cachedTlbs);		// cached tlbs
+	if (IsLoading())
+		cachedTlbs.count = std::min<u32>(cachedTlbs.count, static_cast<u32>(cachedTlbs.PFN0s.size()));
 	Freeze(AllowParams1);	//OSDConfig written (Fast Boot)
 	Freeze(AllowParams2);
 

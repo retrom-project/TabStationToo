@@ -46,6 +46,7 @@ namespace EEJit
 	void RequestFlush();
 	// Tracks whether EEJit::Execute() is currently active inside intExecute() (intJmpBuf is live).
 	void SetExecuting(bool executing);
+	bool IsInExecute();
 	// True when a flush has been requested and not yet performed.
 	bool IsFlushPending();
 	// Called when EE Data Cache is dynamically auto-enabled on an uncached-vs-stack hazard so compiled

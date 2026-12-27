@@ -314,6 +314,10 @@ static void doBranch( u32 target )
 	_doBranch_shared( target );
 	intUpdateCPUCycles();
 	intBranchTest();
+#ifdef ARCH_WASM
+	if (EEJit::IsInExecute() && EEJit::IsFlushPending()) [[unlikely]]
+		Cpu->CancelInstruction();
+#endif
 }
 
 void intDoBranch(u32 target)
@@ -325,6 +329,10 @@ void intDoBranch(u32 target)
 	{
 		intUpdateCPUCycles();
 		intBranchTest();
+#ifdef ARCH_WASM
+		if (EEJit::IsInExecute() && EEJit::IsFlushPending()) [[unlikely]]
+			Cpu->CancelInstruction();
+#endif
 	}
 }
 
@@ -779,6 +787,8 @@ void intJitBranchEnd(u32 target)
 void intJitBranchTest()
 {
 	intBranchTest();
+	if (EEJit::IsFlushPending()) [[unlikely]]
+		Cpu->CancelInstruction();
 }
 
 void intJitStraightLineTest()

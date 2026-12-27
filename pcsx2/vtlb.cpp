@@ -130,7 +130,7 @@ __inline int CheckCache(u32 addr)
 	}
 
 	size_t i = 0;
-	const size_t size = cachedTlbs.count;
+	const size_t size = std::min<size_t>(cachedTlbs.count, cachedTlbs.PFN0s.size());
 
 	const int stride = 4;
 
@@ -239,9 +239,14 @@ DataType vtlb_memRead(u32 addr)
 	{
 		if ((addr & VTLB_PAGE_MASK) + sizeof(DataType) > VTLB_PAGE_SIZE) [[unlikely]]
 		{
-			u8 bytes[sizeof(DataType)];
+			const u32 pc_before = cpuRegs.pc;
+			u8 bytes[sizeof(DataType)] = {};
 			for (size_t i = 0; i < sizeof(DataType); ++i)
+			{
 				bytes[i] = vtlb_memRead<mem8_t>(addr + static_cast<u32>(i));
+				if (cpuRegs.pc != pc_before) [[unlikely]]
+					return 0;
+			}
 			DataType value;
 			std::memcpy(&value, bytes, sizeof(DataType));
 			return value;
@@ -291,9 +296,14 @@ DataType vtlb_memRead(u32 addr)
 			if (hid != UnmappedVirtHandler && hid != UnmappedPhyHandler && hid != DefaultPhyHandler)
 			{
 				auto* const read8 = vmv.assumeHandler<8, false>();
-				u8 bytes[sizeof(DataType)];
+				const u32 pc_before = cpuRegs.pc;
+				u8 bytes[sizeof(DataType)] = {};
 				for (size_t i = 0; i < sizeof(DataType); ++i)
+				{
 					bytes[i] = read8(paddr + static_cast<u32>(i));
+					if (cpuRegs.pc != pc_before) [[unlikely]]
+						return 0;
+				}
 				DataType value;
 				std::memcpy(&value, bytes, sizeof(DataType));
 				return value;
@@ -355,10 +365,15 @@ static __fi void vtlb_memWriteImpl(u32 addr, DataType data, bool allow_jit_exit)
 		if ((addr & VTLB_PAGE_MASK) + sizeof(DataType) > VTLB_PAGE_SIZE) [[unlikely]]
 		{
 			const bool had_cache = CHECK_CACHE;
+			const u32 pc_before = cpuRegs.pc;
 			u8 bytes[sizeof(DataType)];
 			std::memcpy(bytes, &data, sizeof(DataType));
 			for (size_t i = 0; i < sizeof(DataType); ++i)
+			{
 				vtlb_memWriteImpl<mem8_t>(addr + static_cast<u32>(i), bytes[i], false);
+				if (cpuRegs.pc != pc_before) [[unlikely]]
+					break;
+			}
 #ifdef ARCH_WASM
 			if (allow_jit_exit && !had_cache && CHECK_CACHE)
 				EEJit::OnAutoEECacheEnabled();
@@ -416,10 +431,15 @@ static __fi void vtlb_memWriteImpl(u32 addr, DataType data, bool allow_jit_exit)
 				if (hid != UnmappedVirtHandler && hid != UnmappedPhyHandler && hid != DefaultPhyHandler)
 				{
 					auto* const write8 = vmv.assumeHandler<8, true>();
+					const u32 pc_before = cpuRegs.pc;
 					u8 bytes[sizeof(DataType)];
 					std::memcpy(bytes, &data, sizeof(DataType));
 					for (size_t i = 0; i < sizeof(DataType); ++i)
+					{
 						write8(paddr + static_cast<u32>(i), bytes[i]);
+						if (cpuRegs.pc != pc_before) [[unlikely]]
+							return;
+					}
 					return;
 				}
 			}

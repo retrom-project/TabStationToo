@@ -280,6 +280,10 @@ namespace
 				return false;
 		}
 	}
+	bool IsRomCacheRegion(u8 region)
+	{
+		return region == CacheRegion_Rom || region == CacheRegion_Rom1 || region == CacheRegion_Rom2;
+	}
 } // namespace
 
 bool IsAutoEECacheEnabled()
@@ -318,8 +322,18 @@ void FreezeCacheState(SaveStateBase& writer)
 				{
 					entry.region = CacheRegion_None;
 					entry.offset = 0;
-					entry.flags &= ~static_cast<u32>(CacheTag::VALID_FLAG | CacheTag::DIRTY_FLAG);
+					entry.flags &= ~static_cast<u32>(CacheTag::VALID_FLAG | CacheTag::DIRTY_FLAG | 0x800u);
 				}
+				else if (IsRomCacheRegion(entry.region))
+				{
+					entry.flags &= ~static_cast<u32>(CacheTag::DIRTY_FLAG);
+				}
+			}
+			else
+			{
+				entry.region = CacheRegion_None;
+				entry.offset = 0;
+				entry.flags &= ~static_cast<u32>(CacheTag::VALID_FLAG | CacheTag::DIRTY_FLAG | 0x800u);
 			}
 			std::memcpy(entry.data, cache.sets[s].data[w].bytes, sizeof(entry.data));
 			writer.FreezeMem(&entry, sizeof(entry));
@@ -329,14 +343,20 @@ void FreezeCacheState(SaveStateBase& writer)
 
 bool UnfreezeCacheState(const u8* data, size_t size)
 {
+	const auto fail = []() -> bool {
+		resetCache();
+		ResetAutoEECache();
+		return false;
+	};
+
 	constexpr size_t kExpectedSize = sizeof(SerializedCacheHeader) + 64u * 2u * sizeof(SerializedCacheLine);
 	if (!data || size != kExpectedSize)
-		return false;
+		return fail();
 
 	SerializedCacheHeader hdr = {};
 	std::memcpy(&hdr, data, sizeof(hdr));
 	if (hdr.magic != kCacheStateMagic || hdr.version != kCacheStateVersion)
-		return false;
+		return fail();
 
 	Cache restored = {};
 	const u8* cursor = data + sizeof(hdr);
@@ -348,12 +368,33 @@ bool UnfreezeCacheState(const u8* data, size_t size)
 			std::memcpy(&entry, cursor, sizeof(entry));
 			cursor += sizeof(entry);
 
+			if ((entry.flags & ~static_cast<u32>(CacheTag::ALL_BITS)) != 0)
+				return fail();
+
+			const u32 flags = entry.flags & static_cast<u32>(CacheTag::ALL_BITS);
+			const bool has_valid_pfn = (flags & 0x800u) != 0;
+			const bool has_valid = (flags & CacheTag::VALID_FLAG) != 0;
+			const bool has_dirty = (flags & CacheTag::DIRTY_FLAG) != 0;
+
+			if (entry.region == CacheRegion_None)
+			{
+				if (has_valid_pfn || has_valid || has_dirty)
+					return fail();
+			}
+			else
+			{
+				if (!has_valid_pfn)
+					return fail();
+				if (has_dirty && IsRomCacheRegion(entry.region))
+					return fail();
+			}
+
 			uptr host_addr = 0;
 			if (!DecodeCacheHostAddr(entry.region, entry.offset, &host_addr))
-				return false;
+				return fail();
 
 			restored.sets[s].tags[w].rawValue =
-				(host_addr & ~static_cast<uptr>(CacheTag::ALL_BITS)) | (entry.flags & CacheTag::ALL_BITS);
+				(host_addr & ~static_cast<uptr>(CacheTag::ALL_BITS)) | flags;
 			std::memcpy(restored.sets[s].data[w].bytes, entry.data, sizeof(entry.data));
 		}
 	}

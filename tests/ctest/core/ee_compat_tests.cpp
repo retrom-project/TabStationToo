@@ -9,10 +9,17 @@
 #include "pcsx2/SaveState.h"
 #include "pcsx2/vtlb.h"
 
+#ifdef ARCH_WASM
+#include "pcsx2/wasm/CodeWrites.h"
+#include "pcsx2/wasm/EEJit.h"
+#include "pcsx2/wasm/JitHeat.h"
+#endif
+
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstring>
+#include <functional>
 
 using namespace R5900::Interpreter::OpcodeImpl;
 
@@ -24,18 +31,136 @@ namespace
 			   static_cast<u32>(static_cast<u16>(imm));
 	}
 
+	constexpr u32 EncodeJType(u32 op, u32 target)
+	{
+		return ((op & 0x3Fu) << 26) | ((target >> 2) & 0x03FFFFFFu);
+	}
+
+	constexpr u32 OP_J = 0x02;
 	constexpr u32 OP_BEQ = 0x04;
 	constexpr u32 OP_ADDIU = 0x09;
+	constexpr u32 OP_COP0 = 0x10;
 	constexpr u32 OP_LH = 0x21;
 	constexpr u32 OP_LW = 0x23;
 	constexpr u32 OP_LHU = 0x25;
 	constexpr u32 OP_LWU = 0x27;
 	constexpr u32 OP_SH = 0x29;
 	constexpr u32 OP_SW = 0x2B;
+	constexpr u32 OP_SDL = 0x2C;
+	constexpr u32 OP_SDR = 0x2D;
 	constexpr u32 OP_LWC1 = 0x31;
 	constexpr u32 OP_LD = 0x37;
 	constexpr u32 OP_SWC1 = 0x39;
 	constexpr u32 OP_SD = 0x3F;
+
+	constexpr u32 kCacheHeaderSize = 12u;
+	constexpr u32 kCacheEntrySize = 76u;
+	constexpr u32 kCacheFlagDirty = 0x40u;
+	constexpr u32 kCacheFlagValid = 0x20u;
+	constexpr u32 kCacheFlagValidPfn = 0x800u;
+
+	struct TestFaultHandlerState
+	{
+		u32 read8_calls = 0;
+		u32 write8_calls = 0;
+		u32 fault_pc = 0x80000000u;
+	};
+	TestFaultHandlerState g_fault_handler;
+
+	mem8_t FaultHandlerRead8(u32 addr)
+	{
+		g_fault_handler.read8_calls++;
+		cpuRegs.pc = g_fault_handler.fault_pc;
+		return 0;
+	}
+	mem16_t FaultHandlerRead16(u32 addr) { return 0; }
+	mem32_t FaultHandlerRead32(u32 addr) { return 0; }
+	mem64_t FaultHandlerRead64(u32 addr) { return 0; }
+	RETURNS_R128 FaultHandlerRead128(u32 addr) { return r128_zero(); }
+	void FaultHandlerWrite8(u32 addr, mem8_t data)
+	{
+		g_fault_handler.write8_calls++;
+		cpuRegs.pc = g_fault_handler.fault_pc;
+	}
+	void FaultHandlerWrite16(u32 addr, mem16_t data) {}
+	void FaultHandlerWrite32(u32 addr, mem32_t data) {}
+	void FaultHandlerWrite64(u32 addr, mem64_t data) {}
+	void TAKES_R128 FaultHandlerWrite128(u32 addr, r128 data) {}
+
+#ifdef ARCH_WASM
+	std::function<void(u32, u32)> g_jit_ctrl_write32;
+	u32 g_exit_execution_calls = 0;
+	R5900cpu g_wrapped_cpu = {};
+
+	mem8_t JitCtrlRead8(u32 addr) { return 0; }
+	mem16_t JitCtrlRead16(u32 addr) { return 0; }
+	mem32_t JitCtrlRead32(u32 addr) { return 0; }
+	mem64_t JitCtrlRead64(u32 addr) { return 0; }
+	RETURNS_R128 JitCtrlRead128(u32 addr) { return r128_zero(); }
+	void JitCtrlWrite8(u32 addr, mem8_t data) {}
+	void JitCtrlWrite16(u32 addr, mem16_t data) {}
+	void JitCtrlWrite32(u32 addr, mem32_t data)
+	{
+		if (g_jit_ctrl_write32)
+			g_jit_ctrl_write32(addr, data);
+	}
+	void JitCtrlWrite64(u32 addr, mem64_t data) {}
+	void TAKES_R128 JitCtrlWrite128(u32 addr, r128 data) {}
+
+	void WrappedExitExecution()
+	{
+		g_exit_execution_calls++;
+		intCpu.ExitExecution();
+	}
+
+	struct ScopedEEJitTestConfig
+	{
+		int saved_mode = EEJit::g_mode;
+		bool saved_bg = EEJit::g_background;
+		bool saved_ahead = EEJit::g_ahead;
+		bool saved_spin = EEJit::g_spin;
+		bool saved_link = EEJit::g_link;
+		JitHeat::Policy saved_heat = JitHeat::ee;
+		u64 saved_budget = JitHeat::budget_ns;
+		R5900cpu* saved_cpu = Cpu;
+		bool saved_event_active = eeEventTestIsActive;
+
+		ScopedEEJitTestConfig(int mode = 1)
+		{
+			EEJit::g_mode = mode;
+			EEJit::g_background = false;
+			EEJit::g_ahead = false;
+			EEJit::g_spin = false;
+			EEJit::g_link = true;
+			JitHeat::ee.threshold = 1;
+			JitHeat::ee.neighbour = 0;
+			JitHeat::ee.batch = 1;
+			JitHeat::budget_ns = 0;
+			g_jit_ctrl_write32 = nullptr;
+			g_exit_execution_calls = 0;
+			eeEventTestIsActive = false;
+			CodeWrites::NoteAll();
+			EEJit::RequestFlush();
+		}
+
+		~ScopedEEJitTestConfig()
+		{
+			g_jit_ctrl_write32 = nullptr;
+			eeEventTestIsActive = saved_event_active;
+			Cpu = saved_cpu;
+			EEJit::SetExecuting(false);
+			EEJit::RequestFlush();
+			CodeWrites::NoteAll();
+			EEJit::g_mode = saved_mode;
+			EEJit::g_background = saved_bg;
+			EEJit::g_ahead = saved_ahead;
+			EEJit::g_spin = saved_spin;
+			EEJit::g_link = saved_link;
+			JitHeat::ee = saved_heat;
+			JitHeat::budget_ns = saved_budget;
+		}
+	};
+#endif
 
 	// Byte-backed custom VTLB handler that verifies 16/32/64-bit callbacks never receive misaligned addresses.
 	struct TestHandlerState
@@ -555,3 +680,530 @@ TEST_F(EECompatTest, AutoEECacheSavestateRoundTripPreservesDirtyCacheAndFlag)
 	std::memcpy(&backing, &eeMem->Main[0x01FFEFC0u], 4);
 	EXPECT_EQ(backing, 0xCAFE1234u);
 }
+
+TEST_F(EECompatTest, UnfreezeCacheStateRejectsMalformedEntriesAndResetsCleanly)
+{
+	EnableCachedMainRamTlb();
+	cpuRegs.GPR.n.sp.UL[0] = 0x01FFF000u;
+
+	// Build a valid serialized cache state containing one dirty main-RAM line.
+	vtlb_memWrite<mem32_t>(0x21FFEFC0u, 0x11223344u);
+	ASSERT_TRUE(IsAutoEECacheEnabled());
+	vtlb_memWrite<mem32_t>(0x01FFEFC0u, 0xCAFE1234u);
+
+	SaveStateBase::VmStateBuffer valid_buf;
+	memSavingState writer(valid_buf);
+	FreezeCacheState(writer);
+	ASSERT_TRUE(writer.IsOkay());
+	ASSERT_EQ(valid_buf.size(), kCacheHeaderSize + 128u * kCacheEntrySize);
+
+	// Locate the serialized dirty entry.
+	size_t dirty_entry_off = 0;
+	for (size_t i = 0; i < 128u; ++i)
+	{
+		const size_t off = kCacheHeaderSize + i * kCacheEntrySize;
+		const u8 region = valid_buf[off + 4];
+		if (region != 0)
+		{
+			dirty_entry_off = off;
+			break;
+		}
+	}
+	ASSERT_NE(dirty_entry_off, 0u);
+
+	// Helper: seed a distinct live dirty line, attempt Unfreeze with a mutated buffer, and assert rejection + clean reset.
+	const auto expect_rejected_and_reset = [&](auto mutate_fn) {
+		resetCache();
+		SetAutoEECache(true);
+		vtlb_memWrite<mem32_t>(0x01FFEFC0u, 0x55667788u);
+		ASSERT_EQ(vtlb_memRead<mem32_t>(0x01FFEFC0u), 0x55667788u);
+
+		SaveStateBase::VmStateBuffer bad = valid_buf;
+		mutate_fn(bad, dirty_entry_off);
+
+		EXPECT_FALSE(UnfreezeCacheState(bad.data(), bad.size()));
+		EXPECT_FALSE(IsAutoEECacheEnabled());
+
+		// Cache must have been reset cleanly: writeback must NOT corrupt backing RAM or NULL/low memory.
+		writebackCache();
+		u32 backing = 0;
+		std::memcpy(&backing, &eeMem->Main[0x01FFEFC0u], 4);
+		EXPECT_EQ(backing, 0x11223344u);
+	};
+
+	const auto set_entry = [](SaveStateBase::VmStateBuffer& buf, size_t off, u32 flags, u8 region, u32 offset) {
+		std::memcpy(&buf[off + 0], &flags, 4);
+		buf[off + 4] = region;
+		std::memcpy(&buf[off + 8], &offset, 4);
+	};
+
+	// Blocker 1: CacheRegion_None with 0x800 | VALID | DIRTY (crafted NULL/low-addr writeback attack).
+	expect_rejected_and_reset([&](SaveStateBase::VmStateBuffer& b, size_t off) {
+		set_entry(b, off, kCacheFlagValidPfn | kCacheFlagValid | kCacheFlagDirty, 0, 0);
+	});
+	// CacheRegion_None with 0x800 alone, VALID alone, or DIRTY alone.
+	expect_rejected_and_reset([&](SaveStateBase::VmStateBuffer& b, size_t off) {
+		set_entry(b, off, kCacheFlagValidPfn, 0, 0);
+	});
+	expect_rejected_and_reset([&](SaveStateBase::VmStateBuffer& b, size_t off) {
+		set_entry(b, off, kCacheFlagValid, 0, 0);
+	});
+	expect_rejected_and_reset([&](SaveStateBase::VmStateBuffer& b, size_t off) {
+		set_entry(b, off, kCacheFlagDirty, 0, 0);
+	});
+	// Non-None region missing 0x800 (validPFN).
+	expect_rejected_and_reset([&](SaveStateBase::VmStateBuffer& b, size_t off) {
+		set_entry(b, off, kCacheFlagValid | kCacheFlagDirty, 1, 0);
+	});
+	// Out-of-range flag bits above ALL_BITS (0xFFF).
+	expect_rejected_and_reset([&](SaveStateBase::VmStateBuffer& b, size_t off) {
+		set_entry(b, off, 0x1000u | kCacheFlagValidPfn | kCacheFlagValid, 1, 0);
+	});
+	// Note 2b: DIRTY_FLAG rejected on ROM, ROM1, and ROM2 regions.
+	for (u8 rom_region : {u8{2}, u8{3}, u8{4}})
+	{
+		expect_rejected_and_reset([&](SaveStateBase::VmStateBuffer& b, size_t off) {
+			set_entry(b, off, kCacheFlagValidPfn | kCacheFlagValid | kCacheFlagDirty, rom_region, 0);
+		});
+	}
+
+	// Clean (non-dirty) valid ROM cache line MUST still unfreeze cleanly.
+	{
+		SaveStateBase::VmStateBuffer rom_ok = valid_buf;
+		set_entry(rom_ok, dirty_entry_off, kCacheFlagValidPfn | kCacheFlagValid, 2, 0);
+		EXPECT_TRUE(UnfreezeCacheState(rom_ok.data(), rom_ok.size()));
+	}
+
+	// Minor 4: Invalid-PFN lines serialized by FreezeCacheState() must clear VALID|DIRTY|0x800 and round-trip cleanly.
+	{
+		resetCache();
+		SetAutoEECache(true);
+		writeCache32(0x01FFEFC0u, 0xDEADC0DEu, /*validPFN=*/false);
+		SaveStateBase::VmStateBuffer inv_pfn_buf;
+		memSavingState inv_writer(inv_pfn_buf);
+		FreezeCacheState(inv_writer);
+		ASSERT_TRUE(inv_writer.IsOkay());
+		for (size_t i = 0; i < 128u; ++i)
+		{
+			const size_t off = kCacheHeaderSize + i * kCacheEntrySize;
+			u32 flags = 0;
+			std::memcpy(&flags, &inv_pfn_buf[off], 4);
+			if (inv_pfn_buf[off + 4] == 0)
+				EXPECT_EQ(flags & (kCacheFlagValidPfn | kCacheFlagValid | kCacheFlagDirty), 0u);
+		}
+		EXPECT_TRUE(UnfreezeCacheState(inv_pfn_buf.data(), inv_pfn_buf.size()));
+	}
+}
+
+TEST_F(EECompatTest, CheckCacheClampsCorruptCachedTlbsCount)
+{
+	EnableCachedMainRamTlb();
+	cachedTlbs.count = 0xFFFFFFFFu;
+	EXPECT_TRUE(vtlb_CheckCache(0x00010000u));
+	EXPECT_FALSE(vtlb_CheckCache(0x20010000u));
+}
+
+TEST_F(EECompatTest, UnalignedHandlerByteSplitStopsOnExceptionPcChange)
+{
+	g_fault_handler = {};
+	const vtlbHandler h = vtlb_RegisterHandler(
+		FaultHandlerRead8, FaultHandlerRead16, FaultHandlerRead32, FaultHandlerRead64, FaultHandlerRead128,
+		FaultHandlerWrite8, FaultHandlerWrite16, FaultHandlerWrite32, FaultHandlerWrite64, FaultHandlerWrite128);
+	vtlb_MapHandler(h, 0x15001000u, 0x1000u);
+	vtlb_VMap(0x15001000u, 0x15001000u, 0x1000u);
+
+	// Unaligned handler read: first byte changes cpuRegs.pc -> must stop immediately at 1 call (not 4).
+	cpuRegs.pc = 0x00100004u;
+	(void)vtlb_memRead<mem32_t>(0x15001002u);
+	EXPECT_EQ(g_fault_handler.read8_calls, 1u);
+	EXPECT_EQ(cpuRegs.pc, g_fault_handler.fault_pc);
+
+	// Unaligned handler write: first byte changes cpuRegs.pc -> must stop immediately at 1 call (not 8).
+	cpuRegs.pc = 0x00100008u;
+	vtlb_memWrite<mem64_t>(0x15001003u, 0x1122334455667788ULL);
+	EXPECT_EQ(g_fault_handler.write8_calls, 1u);
+	EXPECT_EQ(cpuRegs.pc, g_fault_handler.fault_pc);
+
+	// Page-boundary straddle into faulting handler: must stop on first faulting byte.
+	g_fault_handler.read8_calls = 0;
+	g_fault_handler.write8_calls = 0;
+	vtlb_VMap(0x15002000u, 0x15001000u, 0x1000u);
+	cpuRegs.pc = 0x0010000Cu;
+	(void)vtlb_memRead<mem32_t>(0x15001FFEu);
+	EXPECT_EQ(g_fault_handler.read8_calls, 1u);
+	cpuRegs.pc = 0x00100010u;
+	vtlb_memWrite<mem32_t>(0x15001FFEu, 0xAABBCCDDu);
+	EXPECT_EQ(g_fault_handler.write8_calls, 1u);
+}
+
+#ifdef ARCH_WASM
+TEST_F(EECompatTest, EEJitRuntimeLoadStateFlushesStaleBlocksBothDirections)
+{
+	ScopedEEJitTestConfig jit_cfg(1);
+	EnableCachedMainRamTlb();
+
+	const vtlbHandler ctrl_h = vtlb_RegisterHandler(
+		JitCtrlRead8, JitCtrlRead16, JitCtrlRead32, JitCtrlRead64, JitCtrlRead128,
+		JitCtrlWrite8, JitCtrlWrite16, JitCtrlWrite32, JitCtrlWrite64, JitCtrlWrite128);
+	vtlb_MapHandler(ctrl_h, 0x16000000u, 0x1000u);
+	vtlb_VMap(0x16000000u, 0x16000000u, 0x1000u);
+
+	// Wrap intCpu.ExitExecution to observe RequestFlush() exit calls directly.
+	g_wrapped_cpu = intCpu;
+	g_wrapped_cpu.ExitExecution = WrappedExitExecution;
+	Cpu = &g_wrapped_cpu;
+
+	// RequestFlush() when NOT inside EEJit::Execute() must never call ExitExecution().
+	EEJit::RequestFlush();
+	EXPECT_EQ(g_exit_execution_calls, 0u);
+
+	// Program:
+	//   0x00100000: sw   zero, 0(t9)   # control trigger (phase transitions)
+	//   0x00100004: j    0x00100020
+	//   0x00100008: nop
+	//   0x00100020: lw   s0, 0(s1)     # read cached address 0x01FFEFC0
+	//   0x00100024: sw   s2, 0(s1)     # write s2 to cached address 0x01FFEFC0
+	//   0x00100028: sw   s0, 4(t9)     # report read value & check backing RAM
+	//   0x0010002C: j    0x00100000
+	//   0x00100030: nop
+	const u32 p0 = 0x00100000u;
+	const u32 p1 = 0x00100020u;
+	const u32 code0[] = {
+		EncodeIType(OP_SW, 25, 0, 0),
+		EncodeJType(OP_J, p1),
+		0u,
+	};
+	const u32 code1[] = {
+		EncodeIType(OP_LW, 17, 16, 0),
+		EncodeIType(OP_SW, 17, 18, 0),
+		EncodeIType(OP_SW, 25, 16, 4),
+		EncodeJType(OP_J, p0),
+		0u,
+	};
+	std::memcpy(&eeMem->Main[p0], code0, sizeof(code0));
+	std::memcpy(&eeMem->Main[p1], code1, sizeof(code1));
+	CodeWrites::NoteAll();
+
+	const u32 target_addr = 0x01FFEFC0u;
+	const u32 init_ram = 0x11111111u;
+	std::memcpy(&eeMem->Main[target_addr], &init_ram, 4);
+
+	cpuRegs.pc = p0;
+	cpuRegs.branch = 0;
+	cpuRegs.GPR.n.sp.UL[0] = 0x01FFF000u;
+	cpuRegs.GPR.r[17].UD[0] = target_addr; // s1
+	cpuRegs.GPR.r[18].UD[0] = 0x22222222u; // s2
+	cpuRegs.GPR.r[25].UD[0] = 0x16000000u; // t9
+
+	int phase = 0;
+	bool done = false;
+	u32 observed_phase0 = 0;
+	u32 observed_phase1 = 0;
+	u32 observed_phase2 = 0;
+	u32 ram_after_phase1 = 0;
+	u32 ram_after_phase2 = 0;
+	u32 exit_calls_on_event_flush = 0;
+
+	g_jit_ctrl_write32 = [&](u32 addr, u32 val) {
+		if ((addr & 0xFFFu) == 0)
+		{
+			if (phase == 1)
+			{
+				// Simulate runtime LoadState transitioning CHECK_CACHE: false -> true inside intEventTest().
+				ASSERT_TRUE(EEJit::IsInExecute());
+				eeEventTestIsActive = true;
+				const u32 before_exits = g_exit_execution_calls;
+				Cpu->Reset(); // PreLoadPrep -> ClearCPUExecutionCaches -> intReset -> EEJit::RequestFlush()
+				exit_calls_on_event_flush = g_exit_execution_calls - before_exits;
+				// Must NOT have longjmp'd while eeEventTestIsActive == true; finish loading dirty DCache!
+				resetCache();
+				SetAutoEECache(true);
+				const u32 base_ram = 0x33333333u;
+				std::memcpy(&eeMem->Main[target_addr], &base_ram, 4);
+				writeCache32(target_addr, 0xCAFEBABEu);
+				CodeWrites::NoteAll();
+				eeEventTestIsActive = false;
+				// Simulate intEventTest() exiting via intSafeExitExecution() right after _cpuEventTest_Shared().
+				cpuRegs.GPR.r[18].UD[0] = 0x44444444u; // s2 to write into DCache (must NOT hit backing RAM!)
+				intCpu.ExitExecution();
+			}
+			else if (phase == 2)
+			{
+				// Simulate runtime LoadState transitioning CHECK_CACHE: true -> false while EEJit::Execute() is active.
+				ASSERT_TRUE(EEJit::IsInExecute());
+				eeEventTestIsActive = true;
+				Cpu->Reset();
+				resetCache();
+				ResetAutoEECache();
+				const u32 loaded_ram = 0x55555555u;
+				std::memcpy(&eeMem->Main[target_addr], &loaded_ram, 4);
+				CodeWrites::NoteAll();
+				eeEventTestIsActive = false;
+				cpuRegs.GPR.r[18].UD[0] = 0x66666666u; // s2 must write directly to RAM!
+				intCpu.ExitExecution();
+			}
+		}
+		else if ((addr & 0xFFFu) == 4)
+		{
+			if (phase == 0)
+			{
+				// Warmup with CHECK_CACHE == false completed; blocks p0 and p1 are now compiled with !CHECK_CACHE.
+				observed_phase0 = val;
+				phase = 1;
+			}
+			else if (phase == 1)
+			{
+				// Post false->true LoadState: MUST have flushed stale p1 block, read 0xCAFEBABE from DCache,
+				// and written 0x44444444 into DCache without modifying backing RAM (0x33333333)!
+				observed_phase1 = val;
+				std::memcpy(&ram_after_phase1, &eeMem->Main[target_addr], 4);
+				phase = 2;
+			}
+			else if (phase == 2)
+			{
+				// Post true->false LoadState: MUST have flushed stale p1 block, read 0x55555555 from RAM,
+				// and written 0x66666666 directly into backing RAM!
+				observed_phase2 = val;
+				std::memcpy(&ram_after_phase2, &eeMem->Main[target_addr], 4);
+				done = true;
+				intCpu.ExitExecution();
+			}
+		}
+	};
+
+	for (int iter = 0; iter < 16 && !done; ++iter)
+		Cpu->Execute();
+
+	ASSERT_TRUE(done);
+	EXPECT_EQ(exit_calls_on_event_flush, 1u);
+	EXPECT_EQ(observed_phase0, 0x11111111u);
+	EXPECT_EQ(observed_phase1, 0xCAFEBABEu);
+	EXPECT_EQ(ram_after_phase1, 0x33333333u);
+	EXPECT_EQ(observed_phase2, 0x55555555u);
+	EXPECT_EQ(ram_after_phase2, 0x66666666u);
+	EXPECT_FALSE(IsAutoEECacheEnabled());
+}
+
+TEST_F(EECompatTest, EEJitDelaySlotAutoDCacheViaDoBranchAndIntDoBranchFlushesStaleBlocks)
+{
+	const vtlbHandler ctrl_h = vtlb_RegisterHandler(
+		JitCtrlRead8, JitCtrlRead16, JitCtrlRead32, JitCtrlRead64, JitCtrlRead128,
+		JitCtrlWrite8, JitCtrlWrite16, JitCtrlWrite32, JitCtrlWrite64, JitCtrlWrite128);
+	vtlb_MapHandler(ctrl_h, 0x16000000u, 0x1000u);
+	vtlb_VMap(0x16000000u, 0x16000000u, 0x1000u);
+
+	const auto run_branch_case = [&](int mode_kind) {
+		ScopedEEJitTestConfig jit_cfg(1);
+		resetCache();
+		ResetAutoEECache();
+		EnableCachedMainRamTlb();
+		std::memset(&eeMem->Main[0x00100000u], 0, 0x3000u);
+		std::memset(&eeMem->Main[0x01FFE000u], 0, 0x2000u);
+
+		const u32 cached_addr = 0x01FFEFC0u;
+		const u32 uncached_addr = 0x21FFEFC0u;
+
+		// Target block at 0x00102000: pre-compiled with !CHECK_CACHE before the branch runs!
+		//   0x00102000: beq  t0, zero, +4 -> 0x00102014 (warmup exit when t0 == 0)
+		//   0x00102004: nop
+		//   0x00102008: sw   s2, 0(s1)   # cached store 0xAAAAAAAA -> must go to DCache, NOT backing RAM!
+		//   0x0010200C: lw   s3, 0(s4)   # uncached read -> must still see 0x11223344!
+		//   0x00102010: lw   s5, 0(s1)   # cached read -> must see 0xAAAAAAAA!
+		//   0x00102014: sw   zero, 0(t9) # exit
+		//   0x00102018: j    0x00102014
+		//   0x0010201C: nop
+		const u32 target_pc = 0x00102000u;
+		const u32 target_code[] = {
+			EncodeIType(OP_BEQ, 8, 0, 4),
+			0u,
+			EncodeIType(OP_SW, 17, 18, 0),
+			EncodeIType(OP_LW, 20, 19, 0),
+			EncodeIType(OP_LW, 17, 21, 0),
+			EncodeIType(OP_SW, 25, 0, 0),
+			EncodeJType(OP_J, target_pc + 0x14u),
+			0u,
+		};
+		std::memcpy(&eeMem->Main[target_pc], target_code, sizeof(target_code));
+
+		u32 entry_pc = 0;
+		if (mode_kind == 0)
+		{
+			// Mode 0: Page-boundary taken branch (0x00100FFC -> 0x00102000, delay slot at 0x00101000).
+			// Forces EmitFallback -> doBranch() -> Leave(kAnyPc) -> kFnLookup!
+			entry_pc = 0x00100FFCu;
+			const u32 insn_beq = EncodeIType(OP_BEQ, 0, 0, static_cast<s16>((target_pc - (entry_pc + 4u)) >> 2));
+			const u32 insn_ds = EncodeIType(OP_SW, 20, 16, 0); // sw s0, 0(s4) -> uncached 0x21FFEFC0
+			std::memcpy(&eeMem->Main[entry_pc], &insn_beq, 4);
+			std::memcpy(&eeMem->Main[entry_pc + 4u], &insn_ds, 4);
+		}
+		else if (mode_kind == 1)
+		{
+			// Mode 1: Page-boundary taken branch targeting its OWN delay slot (target == pc + 4) via doBranch()!
+			// Delay slot triggers auto-DCache on first execution; second execution (at target == pc + 4) jumps to target_pc.
+			//   0x00100FFC: beq zero, zero, 0 (target = 0x00101000 = pc + 4)
+			//   0x00101000: sw  s0, 0(s4)     (delay slot -> triggers auto-DCache!)
+			//   0x00101004: j   0x00102000
+			//   0x00101008: nop
+			entry_pc = 0x00100FFCu;
+			const u32 insn_beq = EncodeIType(OP_BEQ, 0, 0, 0);
+			const u32 insn_ds = EncodeIType(OP_SW, 20, 16, 0);
+			const u32 insn_j = EncodeJType(OP_J, target_pc);
+			const u32 insn_nop = 0u;
+			std::memcpy(&eeMem->Main[entry_pc], &insn_beq, 4);
+			std::memcpy(&eeMem->Main[0x00101000u], &insn_ds, 4);
+			std::memcpy(&eeMem->Main[0x00101004u], &insn_j, 4);
+			std::memcpy(&eeMem->Main[0x00101008u], &insn_nop, 4);
+		}
+		else if (mode_kind == 2)
+		{
+			// Mode 2: COP0 taken branch BC0T (EmitFallback -> intDoBranch() -> Leave(kAnyPc) -> kFnLookup).
+			entry_pc = 0x00100000u;
+			const u32 insn_bc0t = EncodeIType(OP_COP0, 8, 1, static_cast<s16>((target_pc - (entry_pc + 4u)) >> 2));
+			const u32 insn_ds = EncodeIType(OP_SW, 20, 16, 0);
+			std::memcpy(&eeMem->Main[entry_pc], &insn_bc0t, 4);
+			std::memcpy(&eeMem->Main[entry_pc + 4u], &insn_ds, 4);
+		}
+		else
+		{
+			// Mode 3: Untaken branch whose delay slot at pc + 4 triggers auto-DCache, followed directly by
+			// cached store/reads in the SAME pre-compiled block!
+			entry_pc = 0x00100000u;
+			const u32 block[] = {
+				EncodeIType(OP_BEQ, 8, 0, 10), // not taken when t0 == 1
+				EncodeIType(OP_SW, 20, 16, 0), // pc+4: delay slot -> uncached store 0x11223344 (triggers auto-DCache!)
+				EncodeIType(OP_SW, 17, 18, 0), // pc+8: cached store 0xAAAAAAAA -> must NOT execute in stale block!
+				EncodeIType(OP_LW, 20, 19, 0), // pc+12: uncached read -> must see 0x11223344!
+				EncodeIType(OP_LW, 17, 21, 0), // pc+16: cached read -> must see 0xAAAAAAAA!
+				EncodeIType(OP_SW, 25, 0, 0),  // exit
+				EncodeJType(OP_J, entry_pc + 20u),
+				0u,
+			};
+			std::memcpy(&eeMem->Main[entry_pc], block, sizeof(block));
+		}
+		CodeWrites::NoteAll();
+
+		bool done = false;
+		g_jit_ctrl_write32 = [&](u32, u32) {
+			done = true;
+			Cpu->ExitExecution();
+		};
+
+		// Step 1: Pre-compile target_pc (and for mode 3, pre-compile entry_pc with safe address) with !CHECK_CACHE.
+		cpuRegs.GPR.n.sp.UL[0] = 0x01FFF000u;
+		cpuRegs.GPR.r[16].UD[0] = 0x11223344u; // s0
+		cpuRegs.GPR.r[17].UD[0] = cached_addr; // s1
+		cpuRegs.GPR.r[18].UD[0] = 0xAAAAAAAAu; // s2
+		cpuRegs.GPR.r[19].UD[0] = 0u;          // s3
+		cpuRegs.GPR.r[21].UD[0] = 0u;          // s5
+		cpuRegs.GPR.r[25].UD[0] = 0x16000000u; // t9
+
+		if (mode_kind != 3)
+		{
+			cpuRegs.pc = target_pc;
+			cpuRegs.branch = 0;
+			cpuRegs.GPR.r[8].UD[0] = 0; // warmup exit
+			cpuRegs.GPR.r[20].UD[0] = uncached_addr;
+			done = false;
+			for (int i = 0; i < 4 && !done; ++i)
+				Cpu->Execute();
+			ASSERT_TRUE(done);
+			ASSERT_FALSE(IsAutoEECacheEnabled());
+		}
+		else
+		{
+			// Pre-compile entry_pc with $s4 pointing far from $sp so !CHECK_CACHE stays false during warmup.
+			cpuRegs.pc = entry_pc;
+			cpuRegs.branch = 0;
+			cpuRegs.GPR.r[8].UD[0] = 1; // BEQ t0, zero not taken
+			cpuRegs.GPR.r[20].UD[0] = 0x20400000u;
+			done = false;
+			for (int i = 0; i < 4 && !done; ++i)
+				Cpu->Execute();
+			ASSERT_TRUE(done);
+			ASSERT_FALSE(IsAutoEECacheEnabled());
+		}
+
+		// Step 2: Execute the branch + delay-slot uncached-stack hazard!
+		cpuRegs.pc = entry_pc;
+		cpuRegs.branch = 0;
+		cpuRegs.GPR.r[8].UD[0] = 1;
+		cpuRegs.GPR.r[19].UD[0] = 0;
+		cpuRegs.GPR.r[20].UD[0] = uncached_addr;
+		cpuRegs.GPR.r[21].UD[0] = 0;
+		done = false;
+		for (int i = 0; i < 8 && !done; ++i)
+			Cpu->Execute();
+
+		ASSERT_TRUE(done) << "mode_kind=" << mode_kind;
+		EXPECT_TRUE(IsAutoEECacheEnabled()) << "mode_kind=" << mode_kind;
+		EXPECT_EQ(cpuRegs.branch, 0) << "mode_kind=" << mode_kind;
+		EXPECT_EQ(cpuRegs.GPR.r[19].UL[0], 0x11223344u) << "mode_kind=" << mode_kind;
+		EXPECT_EQ(cpuRegs.GPR.r[21].UL[0], 0xAAAAAAAAu) << "mode_kind=" << mode_kind;
+		u32 backing = 0;
+		std::memcpy(&backing, &eeMem->Main[cached_addr], 4);
+		EXPECT_EQ(backing, 0x11223344u) << "mode_kind=" << mode_kind;
+	};
+
+	run_branch_case(0); // page-boundary taken branch -> doBranch()
+	run_branch_case(1); // page-boundary taken branch target == pc + 4 -> doBranch()
+	run_branch_case(2); // COP0 BC0T taken branch -> intDoBranch()
+	run_branch_case(3); // untaken branch delay slot -> same pre-compiled block
+}
+
+TEST_F(EECompatTest, EEJitSdlSdrUncachedStackWatchParityAtUnalignedSp)
+{
+	const vtlbHandler ctrl_h = vtlb_RegisterHandler(
+		JitCtrlRead8, JitCtrlRead16, JitCtrlRead32, JitCtrlRead64, JitCtrlRead128,
+		JitCtrlWrite8, JitCtrlWrite16, JitCtrlWrite32, JitCtrlWrite64, JitCtrlWrite128);
+	vtlb_MapHandler(ctrl_h, 0x16000000u, 0x1000u);
+	vtlb_VMap(0x16000000u, 0x16000000u, 0x1000u);
+
+	const auto run_store_case = [&](u32 op, int jit_mode, u32 sp, u32 addr) -> bool {
+		ScopedEEJitTestConfig jit_cfg(jit_mode);
+		resetCache();
+		ResetAutoEECache();
+		EnableCachedMainRamTlb();
+
+		const u32 code_pc = 0x00100000u;
+		const u32 block[] = {
+			EncodeIType(op, 4, 8, 0),    // sdl/sdr t0, 0(a0)
+			EncodeIType(OP_SW, 25, 0, 0), // exit
+			EncodeJType(OP_J, code_pc + 4u),
+			0u,
+		};
+		std::memcpy(&eeMem->Main[code_pc], block, sizeof(block));
+		CodeWrites::NoteAll();
+
+		bool done = false;
+		g_jit_ctrl_write32 = [&](u32, u32) {
+			done = true;
+			Cpu->ExitExecution();
+		};
+
+		cpuRegs.pc = code_pc;
+		cpuRegs.branch = 0;
+		cpuRegs.GPR.n.sp.UL[0] = sp;
+		cpuRegs.GPR.r[4].UD[0] = addr; // a0
+		cpuRegs.GPR.r[8].UD[0] = 0x0123456789ABCDEFULL;
+		cpuRegs.GPR.r[25].UD[0] = 0x16000000u;
+
+		for (int i = 0; i < 4 && !done; ++i)
+			Cpu->Execute();
+		EXPECT_TRUE(done);
+		return IsAutoEECacheEnabled();
+	};
+
+	// Unaligned $sp = 0x01FFF004, addr = 0x21FFF405:
+	//   unmasked pa - sp_pa = +0x401 (outside +0x3FF), masked (addr & ~7) - sp_pa = +0x3FC (inside +0x3FF!).
+	// Both -eejit 0 and -eejit 1 MUST trigger identically for SDL and SDR!
+	for (u32 op : {OP_SDL, OP_SDR})
+	{
+		EXPECT_TRUE(run_store_case(op, 0, 0x01FFF004u, 0x21FFF405u));
+		EXPECT_TRUE(run_store_case(op, 1, 0x01FFF004u, 0x21FFF405u));
+
+		// Just outside boundary even after masking: addr = 0x21FFF408 -> pa_masked - sp_pa = +0x404 >= +0x400.
+		EXPECT_FALSE(run_store_case(op, 0, 0x01FFF004u, 0x21FFF408u));
+		EXPECT_FALSE(run_store_case(op, 1, 0x01FFF004u, 0x21FFF408u));
+	}
+}
+#endif
