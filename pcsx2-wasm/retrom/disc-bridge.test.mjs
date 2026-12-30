@@ -151,7 +151,8 @@ test('attachDiscBridge aborts in-flight read on slot cancel and reports IO error
     },
   };
   let reported = null;
-  const bridge = attachDiscBridge(memory, blockPtr, reader, (err) => { reported = err; });
+  const ioEvents = [];
+  const bridge = attachDiscBridge(memory, blockPtr, reader, (err) => { reported = err; }, (phase) => ioEvents.push(phase));
   try {
     const i32 = new Int32Array(memory.buffer);
     const s0 = slotBase(0);
@@ -170,6 +171,7 @@ test('attachDiscBridge aborts in-flight read on slot cancel and reports IO error
     Atomics.notify(i32, hdr + H_DOORBELL);
     assert.equal(await waitSlotDone(memory, s0), E_CANCELLED);
     assert.equal(aborted, true);
+    assert.deepEqual(ioEvents, ['start', 'end'], 'C++-initiated slot cancel must not emit fatal IO error');
 
     const s1 = slotBase(1);
     Atomics.store(i32, s1 + S_DST, 2048);
@@ -183,6 +185,65 @@ test('attachDiscBridge aborts in-flight read on slot cancel and reports IO error
     Atomics.notify(i32, hdr + H_DOORBELL);
     assert.equal(await waitSlotDone(memory, s1), E_IO);
     assert.equal(reported?.message, 'DISK_IO_BROKEN');
+  } finally {
+    bridge.close();
+  }
+});
+
+test('attachDiscBridge reports IO activity lifecycle and completes aborted reads with E_CANCELLED', async () => {
+  const memory = new WebAssembly.Memory({ initial: 2, maximum: 4, shared: true });
+  const blockPtr = 64;
+  const { hdr, slotBase } = makeRequestBlock(memory, blockPtr, 2);
+  const events = [];
+  let releaseRead = null;
+  const reader = {
+    sizeBytes: 4096,
+    readInto(offset, target, signal) {
+      if (offset === 0) {
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason ?? Error('CONTENT_IO_ABORTED')), { once: true });
+          releaseRead = () => { target.fill(0x12); resolve(target.byteLength); };
+        });
+      }
+      return Promise.reject(Object.assign(Error('CONTENT_IO_ABORTED'), { code: 'ABORTED' }));
+    },
+  };
+  let reported = null;
+  const bridge = attachDiscBridge(memory, blockPtr, reader, (err) => { reported = err; }, (phase) => events.push(phase));
+  try {
+    const i32 = new Int32Array(memory.buffer);
+    const s0 = slotBase(0);
+    Atomics.store(i32, s0 + S_DST, 1024);
+    Atomics.store(i32, s0 + S_LENGTH, 64);
+    Atomics.store(i32, s0 + S_OFFSET_LO, 0);
+    Atomics.store(i32, s0 + S_OFFSET_HI, 0);
+    Atomics.store(i32, s0 + S_GENERATION, bridge.generation);
+    Atomics.store(i32, s0 + S_CANCEL, 0);
+    Atomics.store(i32, s0 + S_STATE, SLOT_PENDING);
+    Atomics.add(i32, hdr + H_DOORBELL, 1);
+    Atomics.notify(i32, hdr + H_DOORBELL);
+    for (let i = 0; i < 50 && !releaseRead; i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    assert.equal(bridge.isIoActive(), true);
+    releaseRead();
+    assert.equal(await waitSlotDone(memory, s0), 64);
+    assert.equal(bridge.isIoActive(), false);
+    assert.deepEqual(events, ['start', 'end']);
+
+    const s1 = slotBase(1);
+    Atomics.store(i32, s1 + S_DST, 2048);
+    Atomics.store(i32, s1 + S_LENGTH, 64);
+    Atomics.store(i32, s1 + S_OFFSET_LO, 64);
+    Atomics.store(i32, s1 + S_OFFSET_HI, 0);
+    Atomics.store(i32, s1 + S_GENERATION, bridge.generation);
+    Atomics.store(i32, s1 + S_CANCEL, 0);
+    Atomics.store(i32, s1 + S_STATE, SLOT_PENDING);
+    Atomics.add(i32, hdr + H_DOORBELL, 1);
+    Atomics.notify(i32, hdr + H_DOORBELL);
+    assert.equal(await waitSlotDone(memory, s1), E_CANCELLED);
+    assert.equal(reported?.message, 'CONTENT_IO_ABORTED');
+    assert.deepEqual(events, ['start', 'end', 'start', 'error', 'end']);
   } finally {
     bridge.close();
   }

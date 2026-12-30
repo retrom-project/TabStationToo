@@ -86,7 +86,7 @@ export function detectDiscExtension(header) {
  * No separate network layer, cache, or read timeout is introduced here: Content I/O owns
  * Range windowing, persistent caching, network outage waits, and abort semantics.
  */
-export function attachDiscBridge(memory, blockPtr, reader, reportFailure) {
+export function attachDiscBridge(memory, blockPtr, reader, reportFailure, options = {}) {
   if (!memory || !(memory.buffer instanceof SharedArrayBuffer)) {
     throw Error('PCSX2_SHARED_MEMORY_REQUIRED');
   }
@@ -96,6 +96,7 @@ export function attachDiscBridge(memory, blockPtr, reader, reportFailure) {
   if (!reader || typeof reader.readInto !== 'function' || !Number.isSafeInteger(reader.sizeBytes) || reader.sizeBytes < 1) {
     throw Error('CONTENT_IO_ABI_MISMATCH');
   }
+  const onIo = typeof options === 'function' ? options : options?.onIo;
 
   let heap = null;
   let u8 = null;
@@ -142,7 +143,11 @@ export function attachDiscBridge(memory, blockPtr, reader, reportFailure) {
   let closed = false;
   let failed = false;
   let fallbackTimer = 0;
+  let activeReads = 0;
   const inflight = new Array(slotCount).fill(null);
+
+  const isAbortedError = (error) =>
+    error?.code === 'ABORTED' || error?.message === 'CONTENT_IO_ABORTED';
 
   const reportFatal = (error) => {
     if (closed || failed) {
@@ -225,10 +230,17 @@ export function attachDiscBridge(memory, blockPtr, reader, reportFailure) {
     }
 
     void (async () => {
+      activeReads += 1;
+      if (activeReads === 1) {
+        onIo?.('start');
+      }
       try {
         let copied = 0;
         while (copied < clampedLength) {
           if (closed || request.done || request.cancelled || controller.signal.aborted) {
+            if (closed && !request.cancelled) {
+              onIo?.('error', Error('CONTENT_IO_ABORTED'));
+            }
             finishSlot(request, E_CANCELLED);
             return;
           }
@@ -236,11 +248,15 @@ export function attachDiscBridge(memory, blockPtr, reader, reportFailure) {
           const scratch = new Uint8Array(chunkLen);
           const got = await cancellable(reader.readInto(offset + copied, scratch, controller.signal), controller.signal);
           if (closed || request.done || request.cancelled || controller.signal.aborted) {
+            if (closed && !request.cancelled) {
+              onIo?.('error', Error('CONTENT_IO_ABORTED'));
+            }
             finishSlot(request, E_CANCELLED);
             return;
           }
           if (got !== chunkLen) {
             const err = Error('CONTENT_IO_LENGTH_MISMATCH');
+            onIo?.('error', err);
             finishSlot(request, E_IO);
             reportFatal(err);
             return;
@@ -256,11 +272,20 @@ export function attachDiscBridge(memory, blockPtr, reader, reportFailure) {
         finishSlot(request, clampedLength);
       } catch (error) {
         if (closed || request.done || request.cancelled || controller.signal.aborted) {
+          if (closed && !request.cancelled) {
+            onIo?.('error', error);
+          }
           finishSlot(request, E_CANCELLED);
           return;
         }
-        finishSlot(request, E_IO);
+        onIo?.('error', error);
+        finishSlot(request, isAbortedError(error) ? E_CANCELLED : E_IO);
         reportFatal(error);
+      } finally {
+        activeReads = Math.max(0, activeReads - 1);
+        if (activeReads === 0) {
+          onIo?.('end');
+        }
       }
     })();
   };
@@ -307,6 +332,9 @@ export function attachDiscBridge(memory, blockPtr, reader, reportFailure) {
   return {
     generation,
     sizeBytes,
+    isIoActive() {
+      return activeReads > 0;
+    },
     close() {
       if (closed) {
         return;

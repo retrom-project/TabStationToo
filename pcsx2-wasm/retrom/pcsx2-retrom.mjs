@@ -31,6 +31,13 @@ const MIN_SURFACE_WIDTH = 320;
 const MIN_SURFACE_HEIGHT = 240;
 const MAX_SURFACE_WIDTH = 1920;
 const MAX_SURFACE_HEIGHT = 1440;
+const BOOT_FIRST_FRAME_TIMEOUT_MS = 180000;
+const STATE_OP_TIMEOUT_MS = 60000;
+const PAUSE_TIMEOUT_MS = 15000;
+const PAUSE_ACTIVE_IO_YIELD_MS = 250;
+const STOP_TIMEOUT_ACTIVE_IO_MS = 500;
+const STOP_TIMEOUT_IDLE_MS = 1500;
+const AUDIO_CLOSE_TIMEOUT_MS = 250;
 export const DEFAULT_DISPLAY_ASPECT_RATIO = 4 / 3;
 
 const BIOS_COMPANION_SPECS = [
@@ -112,6 +119,7 @@ export async function createRetromPcsx2(options) {
   options.target.append(canvas);
 
   let stopped = false;
+  let stopPromise = null;
   let failure = null;
   let module = null;
   let scriptEl = null;
@@ -136,7 +144,27 @@ export async function createRetromPcsx2(options) {
   let checkpointInFlight = false;
   let memcardStatusPtr = 0;
   let memcardReqSeq = 0;
+  let ioActive = false;
+  let ioEpoch = 0;
+  let ioAborted = false;
+  let crashed = false;
+  let pauseQueuedUnconfirmed = false;
   const reader = options.content.disc;
+
+  const onContentIo = (phase) => {
+    if (phase === 'start') {
+      ioActive = true;
+      ioEpoch += 1;
+    } else if (phase === 'error') {
+      ioAborted = true;
+      if (!stopped) {
+        crashed = true;
+      }
+    } else {
+      ioActive = false;
+      ioEpoch += 1;
+    }
+  };
 
   const reportFailure = (error) => {
     if (stopped || failure) {
@@ -157,11 +185,16 @@ export async function createRetromPcsx2(options) {
     }
   };
 
-  const stop = async () => {
+  const onStartupAbort = () => {
+    void stop();
+  };
+
+  const stopInternal = async () => {
     if (stopped) {
       return;
     }
     stopped = true;
+    options.signal?.removeEventListener('abort', onStartupAbort);
     input?.stop();
     input = null;
     if (rafId) {
@@ -184,20 +217,33 @@ export async function createRetromPcsx2(options) {
       framePort.close();
       framePort = null;
     }
-    try {
-      module?._pcsx2web_stop?.();
-    } catch { /* Best-effort stop signal. */ }
+    const wasIoActive = ioActive || Boolean(discBridge?.isIoActive?.());
+    const skipNativeStop = crashed;
+    const stopTimeoutMs = (wasIoActive || ioAborted) ? STOP_TIMEOUT_ACTIVE_IO_MS : STOP_TIMEOUT_IDLE_MS;
+    const stopDeadline = performance.now() + stopTimeoutMs;
+    // Close discBridge first so any pthread blocked in WebDisc::Read wakes immediately with E_CANCELLED.
+    discBridge?.close();
+    discBridge = null;
+    if (!skipNativeStop) {
+      try {
+        module?._pcsx2web_stop?.();
+      } catch {
+        crashed = true;
+      }
+    }
     if (warmupCache) {
       const cache = warmupCache;
       warmupCache = null;
-      await cache.dispose(300);
+      await cache.dispose(skipNativeStop ? 0 : (wasIoActive ? 100 : 300));
     }
-    discBridge?.close();
-    discBridge = null;
-    if (module?._pcsx2web_state) {
-      const until = performance.now() + 500;
-      while (performance.now() < until) {
-        const st = module._pcsx2web_state();
+    if (!skipNativeStop && !crashed && module?._pcsx2web_state) {
+      while (performance.now() < stopDeadline) {
+        let st;
+        try {
+          st = module._pcsx2web_state();
+        } catch {
+          break;
+        }
         if (st === WEB_STATE_STOPPED || st === WEB_STATE_FAILED || st === 0) {
           break;
         }
@@ -212,7 +258,7 @@ export async function createRetromPcsx2(options) {
       audioNode = null;
     }
     if (audioCtx) {
-      await audioCtx.close().catch(() => {});
+      await Promise.race([audioCtx.close().catch(() => {}), sleep(AUDIO_CLOSE_TIMEOUT_MS)]);
       audioCtx = null;
     }
     gainNode = null;
@@ -222,6 +268,13 @@ export async function createRetromPcsx2(options) {
     scriptEl?.remove();
     scriptEl = null;
     canvas.remove();
+  };
+
+  const stop = () => {
+    if (!stopPromise) {
+      stopPromise = stopInternal();
+    }
+    return stopPromise;
   };
 
   const onFramePort = (port) => {
@@ -305,7 +358,8 @@ export async function createRetromPcsx2(options) {
     if (queued !== 0) {
       throw Error('PCSX2_STATE_OP_REJECTED');
     }
-    const until = performance.now() + 60000;
+    let until = performance.now() + STATE_OP_TIMEOUT_MS;
+    let seenIoEpoch = ioEpoch;
     while (performance.now() < until) {
       if (stopped || failure) {
         throw failure ?? Error('PCSX2_RUNTIME_EXITED');
@@ -316,6 +370,10 @@ export async function createRetromPcsx2(options) {
           throw Error(save ? 'PCSX2_SAVE_STATE_FAILED' : 'PCSX2_LOAD_STATE_FAILED');
         }
         return;
+      }
+      if (ioActive || ioEpoch !== seenIoEpoch) {
+        seenIoEpoch = ioEpoch;
+        until = performance.now() + STATE_OP_TIMEOUT_MS;
       }
       await sleep(15);
     }
@@ -359,24 +417,62 @@ export async function createRetromPcsx2(options) {
     }
   };
 
-  const setVmPaused = async (targetPaused) => {
+  const setVmPaused = async (targetPaused, { yieldOnActiveIo = false } = {}) => {
     if (stopped || failure) {
       throw failure ?? Error('PCSX2_RUNTIME_EXITED');
     }
+    if (crashed || ioAborted) {
+      if (targetPaused) {
+        return;
+      }
+      throw failure ?? Error('PCSX2_CORE_ABORTED');
+    }
     const want = targetPaused ? 1 : 0;
-    if (module._pcsx2web_is_paused() === want) {
+    if (module._pcsx2web_is_paused() === want && (!pauseQueuedUnconfirmed || targetPaused)) {
+      pauseQueuedUnconfirmed = false;
       return;
     }
     if (module._pcsx2web_set_paused(want) !== 0) {
       throw Error('PCSX2_PAUSE_FAILED');
     }
-    const until = performance.now() + 15000;
+    let until = performance.now() + PAUSE_TIMEOUT_MS;
+    let seenIoEpoch = ioEpoch;
+    let activeIoYieldAt = (targetPaused && yieldOnActiveIo && ioActive)
+      ? performance.now() + PAUSE_ACTIVE_IO_YIELD_MS
+      : null;
     while (performance.now() < until) {
       if (stopped || failure) {
         throw failure ?? Error('PCSX2_RUNTIME_EXITED');
       }
+      if (crashed || ioAborted) {
+        if (targetPaused) {
+          return;
+        }
+        throw failure ?? Error('PCSX2_CORE_ABORTED');
+      }
       if (module._pcsx2web_is_paused() === want) {
+        pauseQueuedUnconfirmed = false;
         return;
+      }
+      if (targetPaused && yieldOnActiveIo) {
+        if (ioActive) {
+          if (activeIoYieldAt === null) {
+            activeIoYieldAt = performance.now() + PAUSE_ACTIVE_IO_YIELD_MS;
+          }
+          if (performance.now() >= activeIoYieldAt) {
+            pauseQueuedUnconfirmed = true;
+            return;
+          }
+        } else {
+          activeIoYieldAt = null;
+          if (ioEpoch !== seenIoEpoch) {
+            seenIoEpoch = ioEpoch;
+            until = performance.now() + PAUSE_TIMEOUT_MS;
+          }
+        }
+      } else if (ioActive || ioEpoch !== seenIoEpoch) {
+        seenIoEpoch = ioEpoch;
+        until = performance.now() + PAUSE_TIMEOUT_MS;
       }
       await sleep(10);
     }
@@ -387,6 +483,7 @@ export async function createRetromPcsx2(options) {
     if (options.signal?.aborted) {
       throw Error('PCSX2_RUNTIME_EXITED');
     }
+    options.signal?.addEventListener('abort', onStartupAbort, { once: true });
 
     const header = new Uint8Array(Math.min(8, options.disc.sizeBytes));
     await reader.readInto(0, header, options.signal);
@@ -418,7 +515,10 @@ export async function createRetromPcsx2(options) {
       args,
       onFramePort,
       onModule: (mod) => { module = mod; },
-      onAbort: () => reportFailure(Error('PCSX2_CORE_ABORTED')),
+      onAbort: () => {
+        crashed = true;
+        reportFailure(Error('PCSX2_CORE_ABORTED'));
+      },
       signal: options.signal,
       onScript: (el) => { scriptEl = el; },
     });
@@ -428,7 +528,7 @@ export async function createRetromPcsx2(options) {
     }
 
     const discBlockPtr = module._pcsx2web_disc_block() >>> 0;
-    discBridge = attachDiscBridge(module.wasmMemory, discBlockPtr, reader, reportFailure);
+    discBridge = attachDiscBridge(module.wasmMemory, discBlockPtr, reader, reportFailure, onContentIo);
     frameDescPtr = module._pcsx2web_frame() >>> 0;
     memcardStatusPtr = module._pcsx2web_memcard_status() >>> 0;
 
@@ -556,7 +656,8 @@ export async function createRetromPcsx2(options) {
       throw Error('PCSX2_BOOT_REJECTED');
     }
 
-    const bootDeadline = performance.now() + 180000;
+    let bootDeadline = performance.now() + BOOT_FIRST_FRAME_TIMEOUT_MS;
+    let bootSeenIoEpoch = ioEpoch;
     while (performance.now() < bootDeadline) {
       if (stopped || options.signal?.aborted) {
         throw Error('PCSX2_RUNTIME_EXITED');
@@ -571,6 +672,10 @@ export async function createRetromPcsx2(options) {
       if (st === WEB_STATE_RUNNING && presentedFrames > 0) {
         break;
       }
+      if (ioActive || ioEpoch !== bootSeenIoEpoch) {
+        bootSeenIoEpoch = ioEpoch;
+        bootDeadline = performance.now() + BOOT_FIRST_FRAME_TIMEOUT_MS;
+      }
       await sleep(20);
     }
     if (presentedFrames === 0) {
@@ -582,6 +687,7 @@ export async function createRetromPcsx2(options) {
       module.ccall('pcsx2web_set_boot_state', 'number', ['string'], ['']);
     }
 
+    options.signal?.removeEventListener('abort', onStartupAbort);
     input = bindInput(module, canvas, win, unlockAudio);
     canvas.focus();
   } catch (error) {
@@ -593,11 +699,17 @@ export async function createRetromPcsx2(options) {
     canvas,
     frameCount: () => Math.max(presentedFrames, module._pcsx2web_vsync_count() >>> 0),
     async pause() {
+      const wasPaused = paused;
       input?.pause();
-      await setVmPaused(true);
       paused = true;
       if (audioCtx && audioCtx.state === 'running') {
         await audioCtx.suspend().catch(() => {});
+      }
+      try {
+        await setVmPaused(true, { yieldOnActiveIo: true });
+      } catch (error) {
+        paused = wasPaused;
+        throw error;
       }
     },
     async resume() {
@@ -622,9 +734,9 @@ export async function createRetromPcsx2(options) {
       try {
         input?.pause();
         pausedInput = true;
-        if (!wasPaused) {
+        if (!wasPaused || pauseQueuedUnconfirmed) {
           await setVmPaused(true);
-          pausedVm = true;
+          pausedVm = !wasPaused;
         }
         await waitMemcardIdle();
         await runStateOp(true, statePath);
